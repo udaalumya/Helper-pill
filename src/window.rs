@@ -63,9 +63,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
     TranslateMessage, CREATESTRUCTW, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, HICON, HWND_TOPMOST,
-    IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXDRAG, SM_CXSMICON, SM_CYDRAG, SM_CYSMICON,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MA_NOACTIVATE, MF_SEPARATOR,
+    MF_STRING, MSG, SM_CXDRAG, SM_CXSMICON, SM_CYDRAG, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
@@ -86,13 +85,15 @@ use crate::recent_files::{
     format_relative_age, format_size, scan_recent_files, FolderSource, RecentFile,
 };
 use crate::settings::{
-    load_settings, save_settings, AccentMode, HoverDelay, OpenMode, PillOpacity, PillSize,
-    Settings, ThemeMode,
+    load_settings, AccentMode, OpenMode, Settings, ThemeMode,
+};
+use crate::settings_window::{
+    open_or_focus_settings, WM_APP_SETTINGS_CLOSED, WM_APP_SETTINGS_RELOAD,
 };
 use crate::shell_ops::{
     check_and_try_eject, close_app_gracefully, discover_known_folders, drag_drop_file,
     get_windows_accent_rgb, is_start_with_windows_enabled, is_windows_light_theme,
-    list_removable_drives, open_file, set_start_with_windows, start_folder_watcher,
+    list_removable_drives, open_file, start_folder_watcher,
 };
 use crate::slow_pc::{sample_slow_pc, AppUsage, SlowPcReport};
 use crate::tidy_up::{
@@ -111,24 +112,7 @@ const OPEN_DELAY_TIMER_ID: usize = 3;
 const CLOSE_DELAY_TIMER_ID: usize = 4;
 const TRAY_ICON_ID: u32 = 1;
 const IDM_QUIT: u32 = 1001;
-const IDM_OPEN_HOVER: u32 = 1010;
-const IDM_OPEN_CLICK: u32 = 1011;
-const IDM_DELAY_FAST: u32 = 1020;
-const IDM_DELAY_NORMAL: u32 = 1021;
-const IDM_DELAY_RELAXED: u32 = 1022;
-const IDM_HIDE_FULLSCREEN: u32 = 1030;
-const IDM_START_WITH_WINDOWS: u32 = 1031;
-const IDM_THEME_DARK: u32 = 1040;
-const IDM_THEME_LIGHT: u32 = 1041;
-const IDM_THEME_FOLLOW: u32 = 1042;
-const IDM_ACCENT_AMBER: u32 = 1050;
-const IDM_ACCENT_WINDOWS: u32 = 1051;
-const IDM_SIZE_SMALL: u32 = 1060;
-const IDM_SIZE_NORMAL: u32 = 1061;
-const IDM_SIZE_LARGE: u32 = 1062;
-const IDM_OPACITY_100: u32 = 1070;
-const IDM_OPACITY_90: u32 = 1071;
-const IDM_OPACITY_80: u32 = 1072;
+const IDM_SETTINGS: u32 = 1002;
 
 fn to_d2d_color(c: Rgba) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -146,6 +130,7 @@ struct PendingClose {
 
 struct PillApp {
     hwnd: HWND,
+    settings_hwnd: Option<HWND>,
     dpi: u32,
     settings: Settings,
     hovered: bool,
@@ -350,6 +335,7 @@ impl PillApp {
 
         Ok(Self {
             hwnd,
+            settings_hwnd: None,
             dpi: initial_dpi,
             settings,
             hovered: false,
@@ -2218,6 +2204,25 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
+        WM_APP_SETTINGS_RELOAD => {
+            let mut reloaded = load_settings();
+            reloaded.start_with_windows = is_start_with_windows_enabled();
+            app.settings = reloaded;
+            if app.settings.open_mode == OpenMode::Click && app.open_timer_active {
+                let _ = KillTimer(Some(hwnd), OPEN_DELAY_TIMER_ID);
+                app.open_timer_active = false;
+            }
+            let _ = app.visual.SetOpacity(app.settings.opacity.alpha());
+            app.check_fullscreen();
+            let _ = app.update_layout_and_redraw();
+            LRESULT(0)
+        }
+
+        WM_APP_SETTINGS_CLOSED => {
+            app.settings_hwnd = None;
+            LRESULT(0)
+        }
+
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_CONTEXTMENU || event == WM_LBUTTONUP {
@@ -2227,6 +2232,9 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_DESTROY => {
+            if let Some(shwnd) = app.settings_hwnd.take() {
+                let _ = DestroyWindow(shwnd);
+            }
             HOOK_HWND.store(0, std::sync::atomic::Ordering::Relaxed);
             if !app.win_event_hook.is_invalid() {
                 let _ = UnhookWinEvent(app.win_event_hook);
@@ -2376,205 +2384,7 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &mut PillApp) { unsafe {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let Ok(behaviour_menu) = CreatePopupMenu() else {
-        let _ = DestroyMenu(menu);
-        return;
-    };
-    let Ok(open_on_menu) = CreatePopupMenu() else {
-        let _ = DestroyMenu(behaviour_menu);
-        let _ = DestroyMenu(menu);
-        return;
-    };
-    let Ok(delay_menu) = CreatePopupMenu() else {
-        let _ = DestroyMenu(open_on_menu);
-        let _ = DestroyMenu(behaviour_menu);
-        let _ = DestroyMenu(menu);
-        return;
-    };
-
-    let check_flag = |checked: bool| {
-        if checked {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING | MF_UNCHECKED
-        }
-    };
-
-    let _ = AppendMenuW(
-        open_on_menu,
-        check_flag(app.settings.open_mode == OpenMode::Hover),
-        IDM_OPEN_HOVER as usize,
-        w!("Hover"),
-    );
-    let _ = AppendMenuW(
-        open_on_menu,
-        check_flag(app.settings.open_mode == OpenMode::Click),
-        IDM_OPEN_CLICK as usize,
-        w!("Click"),
-    );
-
-    let _ = AppendMenuW(
-        delay_menu,
-        check_flag(app.settings.delay == HoverDelay::Fast),
-        IDM_DELAY_FAST as usize,
-        w!("Fast (80 / 180 ms)"),
-    );
-    let _ = AppendMenuW(
-        delay_menu,
-        check_flag(app.settings.delay == HoverDelay::Normal),
-        IDM_DELAY_NORMAL as usize,
-        w!("Normal (220 / 400 ms)"),
-    );
-    let _ = AppendMenuW(
-        delay_menu,
-        check_flag(app.settings.delay == HoverDelay::Relaxed),
-        IDM_DELAY_RELAXED as usize,
-        w!("Relaxed (450 / 750 ms)"),
-    );
-
-    let _ = AppendMenuW(
-        behaviour_menu,
-        MF_POPUP,
-        open_on_menu.0 as usize,
-        w!("Open on"),
-    );
-    let _ = AppendMenuW(
-        behaviour_menu,
-        MF_POPUP,
-        delay_menu.0 as usize,
-        w!("Delay"),
-    );
-    let _ = AppendMenuW(
-        behaviour_menu,
-        check_flag(app.settings.hide_in_fullscreen),
-        IDM_HIDE_FULLSCREEN as usize,
-        w!("Hide in fullscreen"),
-    );
-
-    let Ok(appearance_menu) = CreatePopupMenu() else {
-        let _ = DestroyMenu(menu);
-        return;
-    };
-    let Ok(theme_menu) = CreatePopupMenu() else {
-        let _ = DestroyMenu(appearance_menu);
-        let _ = DestroyMenu(menu);
-        return;
-    };
-    let Ok(accent_menu) = CreatePopupMenu() else {
-        let _ = DestroyMenu(theme_menu);
-        let _ = DestroyMenu(appearance_menu);
-        let _ = DestroyMenu(menu);
-        return;
-    };
-    let Ok(size_menu) = CreatePopupMenu() else {
-        let _ = DestroyMenu(accent_menu);
-        let _ = DestroyMenu(theme_menu);
-        let _ = DestroyMenu(appearance_menu);
-        let _ = DestroyMenu(menu);
-        return;
-    };
-    let Ok(opacity_menu) = CreatePopupMenu() else {
-        let _ = DestroyMenu(size_menu);
-        let _ = DestroyMenu(accent_menu);
-        let _ = DestroyMenu(theme_menu);
-        let _ = DestroyMenu(appearance_menu);
-        let _ = DestroyMenu(menu);
-        return;
-    };
-
-    let _ = AppendMenuW(
-        theme_menu,
-        check_flag(app.settings.theme == ThemeMode::Dark),
-        IDM_THEME_DARK as usize,
-        w!("Dark"),
-    );
-    let _ = AppendMenuW(
-        theme_menu,
-        check_flag(app.settings.theme == ThemeMode::Light),
-        IDM_THEME_LIGHT as usize,
-        w!("Light"),
-    );
-    let _ = AppendMenuW(
-        theme_menu,
-        check_flag(app.settings.theme == ThemeMode::FollowWindows),
-        IDM_THEME_FOLLOW as usize,
-        w!("Follow Windows"),
-    );
-
-    let _ = AppendMenuW(
-        accent_menu,
-        check_flag(app.settings.accent == AccentMode::Amber),
-        IDM_ACCENT_AMBER as usize,
-        w!("Amber"),
-    );
-    let _ = AppendMenuW(
-        accent_menu,
-        check_flag(app.settings.accent == AccentMode::WindowsAccent),
-        IDM_ACCENT_WINDOWS as usize,
-        w!("Windows accent"),
-    );
-
-    let _ = AppendMenuW(
-        size_menu,
-        check_flag(app.settings.size == PillSize::Small),
-        IDM_SIZE_SMALL as usize,
-        w!("Small"),
-    );
-    let _ = AppendMenuW(
-        size_menu,
-        check_flag(app.settings.size == PillSize::Normal),
-        IDM_SIZE_NORMAL as usize,
-        w!("Normal"),
-    );
-    let _ = AppendMenuW(
-        size_menu,
-        check_flag(app.settings.size == PillSize::Large),
-        IDM_SIZE_LARGE as usize,
-        w!("Large"),
-    );
-
-    let _ = AppendMenuW(
-        opacity_menu,
-        check_flag(app.settings.opacity == PillOpacity::Full),
-        IDM_OPACITY_100 as usize,
-        w!("100%"),
-    );
-    let _ = AppendMenuW(
-        opacity_menu,
-        check_flag(app.settings.opacity == PillOpacity::Ninety),
-        IDM_OPACITY_90 as usize,
-        w!("90%"),
-    );
-    let _ = AppendMenuW(
-        opacity_menu,
-        check_flag(app.settings.opacity == PillOpacity::Eighty),
-        IDM_OPACITY_80 as usize,
-        w!("80%"),
-    );
-
-    let _ = AppendMenuW(appearance_menu, MF_POPUP, theme_menu.0 as usize, w!("Theme"));
-    let _ = AppendMenuW(appearance_menu, MF_POPUP, accent_menu.0 as usize, w!("Accent"));
-    let _ = AppendMenuW(appearance_menu, MF_POPUP, size_menu.0 as usize, w!("Size"));
-    let _ = AppendMenuW(appearance_menu, MF_POPUP, opacity_menu.0 as usize, w!("Opacity"));
-
-    let _ = AppendMenuW(
-        menu,
-        MF_POPUP,
-        behaviour_menu.0 as usize,
-        w!("Behaviour"),
-    );
-    let _ = AppendMenuW(
-        menu,
-        MF_POPUP,
-        appearance_menu.0 as usize,
-        w!("Appearance"),
-    );
-    let _ = AppendMenuW(
-        menu,
-        check_flag(app.settings.start_with_windows),
-        IDM_START_WITH_WINDOWS as usize,
-        w!("Start with Windows"),
-    );
+    let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS as usize, w!("Settings"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT as usize, w!("Quit Helper Pill"));
 
@@ -2594,99 +2404,13 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &mut PillApp) { unsafe {
     let _ = DestroyMenu(menu);
 
     match cmd.0 as u32 {
+        IDM_SETTINGS => {
+            let icon = load_app_tray_icon().unwrap_or_default();
+            app.settings_hwnd =
+                open_or_focus_settings(hwnd, app.settings.clone(), app.settings_hwnd, icon);
+        }
         IDM_QUIT => {
             let _ = DestroyWindow(hwnd);
-        }
-        IDM_OPEN_HOVER => {
-            app.settings.open_mode = OpenMode::Hover;
-            save_settings(&app.settings);
-        }
-        IDM_OPEN_CLICK => {
-            app.settings.open_mode = OpenMode::Click;
-            if app.open_timer_active {
-                let _ = KillTimer(Some(hwnd), OPEN_DELAY_TIMER_ID);
-                app.open_timer_active = false;
-            }
-            save_settings(&app.settings);
-        }
-        IDM_DELAY_FAST => {
-            app.settings.delay = HoverDelay::Fast;
-            save_settings(&app.settings);
-        }
-        IDM_DELAY_NORMAL => {
-            app.settings.delay = HoverDelay::Normal;
-            save_settings(&app.settings);
-        }
-        IDM_DELAY_RELAXED => {
-            app.settings.delay = HoverDelay::Relaxed;
-            save_settings(&app.settings);
-        }
-        IDM_HIDE_FULLSCREEN => {
-            app.settings.hide_in_fullscreen = !app.settings.hide_in_fullscreen;
-            save_settings(&app.settings);
-            app.check_fullscreen();
-        }
-        IDM_START_WITH_WINDOWS => {
-            let target = !app.settings.start_with_windows;
-            if set_start_with_windows(target) {
-                app.settings.start_with_windows = target;
-                save_settings(&app.settings);
-            }
-        }
-        IDM_THEME_DARK => {
-            app.settings.theme = ThemeMode::Dark;
-            save_settings(&app.settings);
-            let _ = app.draw();
-        }
-        IDM_THEME_LIGHT => {
-            app.settings.theme = ThemeMode::Light;
-            save_settings(&app.settings);
-            let _ = app.draw();
-        }
-        IDM_THEME_FOLLOW => {
-            app.settings.theme = ThemeMode::FollowWindows;
-            save_settings(&app.settings);
-            let _ = app.draw();
-        }
-        IDM_ACCENT_AMBER => {
-            app.settings.accent = AccentMode::Amber;
-            save_settings(&app.settings);
-            let _ = app.draw();
-        }
-        IDM_ACCENT_WINDOWS => {
-            app.settings.accent = AccentMode::WindowsAccent;
-            save_settings(&app.settings);
-            let _ = app.draw();
-        }
-        IDM_SIZE_SMALL => {
-            app.settings.size = PillSize::Small;
-            save_settings(&app.settings);
-            let _ = app.update_layout_and_redraw();
-        }
-        IDM_SIZE_NORMAL => {
-            app.settings.size = PillSize::Normal;
-            save_settings(&app.settings);
-            let _ = app.update_layout_and_redraw();
-        }
-        IDM_SIZE_LARGE => {
-            app.settings.size = PillSize::Large;
-            save_settings(&app.settings);
-            let _ = app.update_layout_and_redraw();
-        }
-        IDM_OPACITY_100 => {
-            app.settings.opacity = PillOpacity::Full;
-            save_settings(&app.settings);
-            let _ = app.visual.SetOpacity(app.settings.opacity.alpha());
-        }
-        IDM_OPACITY_90 => {
-            app.settings.opacity = PillOpacity::Ninety;
-            save_settings(&app.settings);
-            let _ = app.visual.SetOpacity(app.settings.opacity.alpha());
-        }
-        IDM_OPACITY_80 => {
-            app.settings.opacity = PillOpacity::Eighty;
-            save_settings(&app.settings);
-            let _ = app.visual.SetOpacity(app.settings.opacity.alpha());
         }
         _ => {}
     }
