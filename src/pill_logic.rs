@@ -81,6 +81,7 @@ pub enum SlowPcHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EjectHit {
+    CycleDrive,
     Check,
     TryEject,
     CloseBlocker(usize),
@@ -200,6 +201,9 @@ pub fn hit_test_eject(
     has_pending_close: bool,
 ) -> Option<EjectHit> {
     if has_drive && (42.0..=70.0).contains(&y_dip) {
+        if (16.0..=174.0).contains(&x_dip) {
+            return Some(EjectHit::CycleDrive);
+        }
         if (180.0..=256.0).contains(&x_dip) {
             return Some(EjectHit::Check);
         }

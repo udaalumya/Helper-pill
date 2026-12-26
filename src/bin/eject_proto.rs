@@ -6,10 +6,11 @@ use std::path::Path;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW, CM_Get_Parent,
-    CM_Locate_DevNodeW, CM_Request_Device_EjectW, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
-    CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS, PNP_VETO_TYPE,
+    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW,
+    CM_Get_Device_Interface_PropertyW, CM_Get_Parent, CM_Locate_DevNodeW, CM_Request_Device_EjectW,
+    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS, PNP_VETO_TYPE,
 };
+use windows::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROPTYPE};
 use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, MAX_PATH};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
@@ -153,55 +154,77 @@ fn test_candidate_1_cm_eject(drive_letter: char, do_eject: bool) {
         };
         println!("Matched disk interface: {iface}");
 
-        // Convert interface path to DevNode instance ID by querying or locating via SetupAPI/CM:
-        // Note: interface path usually starts with \\?\USBSTOR#...#{guid}; we can extract instance ID
-        // or test CM_Locate_DevNodeW if we have the instance ID.
-        if let Some(stripped) = iface.strip_prefix(r"\\?\") {
-            if let Some(last_hash) = stripped.rfind('#') {
-                let instance_id = stripped[..last_hash].replace('#', "\\");
-                println!("Derived Disk DevInst ID: {instance_id}");
-                let w_id = to_wide_null(&instance_id);
-                let mut disk_devinst = 0u32;
-                let cr = CM_Locate_DevNodeW(
-                    &mut disk_devinst,
-                    PCWSTR(w_id.as_ptr()),
-                    CM_LOCATE_DEVNODE_NORMAL,
+        let w_iface = to_wide_null(&iface);
+        let mut prop_type = DEVPROPTYPE::default();
+        let mut size = 0u32;
+        let _ = CM_Get_Device_Interface_PropertyW(
+            PCWSTR(w_iface.as_ptr()),
+            &DEVPKEY_Device_InstanceId,
+            &mut prop_type,
+            None,
+            &mut size,
+            0,
+        );
+        let mut id_buf = vec![0u8; size as usize];
+        let cr_prop = CM_Get_Device_Interface_PropertyW(
+            PCWSTR(w_iface.as_ptr()),
+            &DEVPKEY_Device_InstanceId,
+            &mut prop_type,
+            Some(id_buf.as_mut_ptr()),
+            &mut size,
+            0,
+        );
+        if cr_prop == CR_SUCCESS && size > 0 {
+            let u16s: Vec<u16> = id_buf
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&ch| ch != 0)
+                .collect();
+            let instance_id = String::from_utf16_lossy(&u16s);
+            println!("Property Disk DevInst ID: {instance_id}");
+            let w_id = to_wide_null(&instance_id);
+            let mut disk_devinst = 0u32;
+            let cr = CM_Locate_DevNodeW(
+                &mut disk_devinst,
+                PCWSTR(w_id.as_ptr()),
+                CM_LOCATE_DEVNODE_NORMAL,
+            );
+            if cr == CR_SUCCESS {
+                let mut parent_devinst = 0u32;
+                let p_cr = CM_Get_Parent(&mut parent_devinst, disk_devinst, 0);
+                println!(
+                    "CM_Locate_DevNodeW OK (devinst={disk_devinst}), CM_Get_Parent={:?} (parent={parent_devinst})",
+                    p_cr
                 );
-                if cr == CR_SUCCESS {
-                    let mut parent_devinst = 0u32;
-                    let p_cr = CM_Get_Parent(&mut parent_devinst, disk_devinst, 0);
-                    println!(
-                        "CM_Locate_DevNodeW OK (devinst={disk_devinst}), CM_Get_Parent={:?} (parent={parent_devinst})",
-                        p_cr
-                    );
-                    if do_eject {
-                        let eject_node = if p_cr == CR_SUCCESS {
-                            parent_devinst
-                        } else {
-                            disk_devinst
-                        };
-                        let mut veto_type = PNP_VETO_TYPE::default();
-                        let mut veto_name = [0u16; MAX_PATH as usize];
-                        let ej_cr = CM_Request_Device_EjectW(
-                            eject_node,
-                            Some(&mut veto_type),
-                            Some(&mut veto_name),
-                            0,
-                        );
-                        let name_str = String::from_utf16_lossy(
-                            &veto_name[..veto_name.iter().position(|&c| c == 0).unwrap_or(0)],
-                        );
-                        println!(
-                            "CM_Request_Device_EjectW -> CR={:?}, VetoType={:?}, VetoName={:?}",
-                            ej_cr, veto_type, name_str
-                        );
+                if do_eject {
+                    let eject_node = if p_cr == CR_SUCCESS {
+                        parent_devinst
                     } else {
-                        println!("(Pass --eject {drive_letter}: to actually invoke CM_Request_Device_EjectW)");
-                    }
+                        disk_devinst
+                    };
+                    let mut veto_type = PNP_VETO_TYPE::default();
+                    let mut veto_name = [0u16; MAX_PATH as usize];
+                    let ej_cr = CM_Request_Device_EjectW(
+                        eject_node,
+                        Some(&mut veto_type),
+                        Some(&mut veto_name),
+                        0,
+                    );
+                    let name_str = String::from_utf16_lossy(
+                        &veto_name[..veto_name.iter().position(|&c| c == 0).unwrap_or(0)],
+                    );
+                    println!(
+                        "CM_Request_Device_EjectW -> CR={:?}, VetoType={:?}, VetoName={:?}",
+                        ej_cr, veto_type, name_str
+                    );
                 } else {
-                    println!("CM_Locate_DevNodeW failed: {:?}", cr);
+                    println!("(Pass --eject {drive_letter}: to actually invoke CM_Request_Device_EjectW)");
                 }
+            } else {
+                println!("CM_Locate_DevNodeW failed: {:?}", cr);
             }
+        } else {
+            println!("CM_Get_Device_Interface_PropertyW failed: {:?}", cr_prop);
         }
     }
 }

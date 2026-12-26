@@ -128,6 +128,7 @@ struct PillApp {
     slow_loading: bool,
     slow_rx: Option<Receiver<SlowPcReport>>,
     eject_drives: Vec<RemovableDrive>,
+    eject_drive_idx: usize,
     eject_result: Option<EjectCheckResult>,
     eject_loading: bool,
     eject_rx: Option<Receiver<EjectCheckResult>>,
@@ -324,6 +325,7 @@ impl PillApp {
             slow_loading: false,
             slow_rx: None,
             eject_drives: Vec::new(),
+            eject_drive_idx: 0,
             eject_result: None,
             eject_loading: false,
             eject_rx: None,
@@ -1142,8 +1144,13 @@ impl PillApp {
                         None,
                     )?;
 
-                    if let Some(drive) = self.eject_drives.first() {
-                        let drive_u16: Vec<u16> = drive.label.encode_utf16().collect();
+                    if let Some(drive) = self.eject_drives.get(self.eject_drive_idx).or_else(|| self.eject_drives.first()) {
+                        let text = if self.eject_drives.len() > 1 {
+                            format!("{} ({}/{})", drive.label, self.eject_drive_idx + 1, self.eject_drives.len())
+                        } else {
+                            drive.label.clone()
+                        };
+                        let drive_u16: Vec<u16> = text.encode_utf16().collect();
                         dc.DrawText(
                             &drive_u16,
                             &self.row_name_format,
@@ -1775,6 +1782,7 @@ unsafe extern "system" fn wnd_proc(
                             app.start_slow_pc_scan();
                         } else if tab == PillTab::Eject {
                             app.eject_drives = list_removable_drives();
+                            app.eject_drive_idx = 0;
                         }
                         let _ = app.update_layout_and_redraw();
                     }
@@ -1924,8 +1932,21 @@ unsafe extern "system" fn wnd_proc(
                             app.pending_close.is_some(),
                         ) {
                             match hit {
+                                EjectHit::CycleDrive => {
+                                    if app.eject_drives.len() > 1 {
+                                        app.eject_drive_idx =
+                                            (app.eject_drive_idx + 1) % app.eject_drives.len();
+                                        app.eject_result = None;
+                                        app.pending_close = None;
+                                        let _ = app.draw();
+                                    }
+                                }
                                 EjectHit::Check => {
-                                    if let Some(d) = app.eject_drives.first() {
+                                    if let Some(d) = app
+                                        .eject_drives
+                                        .get(app.eject_drive_idx)
+                                        .or_else(|| app.eject_drives.first())
+                                    {
                                         let letter = d.letter;
                                         app.pending_close = None;
                                         app.start_eject_check(letter, false);
@@ -1933,7 +1954,11 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
                                 EjectHit::TryEject => {
-                                    if let Some(d) = app.eject_drives.first() {
+                                    if let Some(d) = app
+                                        .eject_drives
+                                        .get(app.eject_drive_idx)
+                                        .or_else(|| app.eject_drives.first())
+                                    {
                                         let letter = d.letter;
                                         app.pending_close = None;
                                         app.start_eject_check(letter, true);
@@ -1960,7 +1985,11 @@ unsafe extern "system" fn wnd_proc(
                                 EjectHit::ConfirmClose => {
                                     if let Some(pc) = app.pending_close.take() {
                                         close_app_gracefully(&pc.pids);
-                                        if let Some(d) = app.eject_drives.first() {
+                                        if let Some(d) = app
+                                            .eject_drives
+                                            .get(app.eject_drive_idx)
+                                            .or_else(|| app.eject_drives.first())
+                                        {
                                             let letter = d.letter;
                                             app.start_eject_check(letter, false);
                                         }
@@ -1975,6 +2004,7 @@ unsafe extern "system" fn wnd_proc(
                                     app.pending_close = None;
                                     app.eject_result = None;
                                     app.eject_drives = list_removable_drives();
+                                    app.eject_drive_idx = 0;
                                     let _ = app.draw();
                                 }
                             }
