@@ -637,3 +637,56 @@ pub fn set_start_with_windows(enabled: bool) -> bool {
         ok
     }
 }
+
+/// Reads `HKCU\...\Personalize\AppsUseLightTheme` (returns true when Windows apps use Light theme).
+pub fn is_windows_light_theme() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, None, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return false;
+        }
+        let mut val: u32 = 0;
+        let mut size: u32 = size_of::<u32>() as u32;
+        let res = RegQueryValueExW(
+            hkey,
+            w!("AppsUseLightTheme"),
+            None,
+            None,
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(hkey);
+        res == ERROR_SUCCESS && val != 0
+    }
+}
+
+/// Reads `HKCU\Software\Microsoft\Windows\DWM\AccentColor` (`0xAABBGGRR`) as normalized `(r, g, b)`.
+pub fn get_windows_accent_rgb() -> Option<(f32, f32, f32)> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = w!("Software\\Microsoft\\Windows\\DWM");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, None, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut abgr: u32 = 0;
+        let mut size: u32 = size_of::<u32>() as u32;
+        let res = RegQueryValueExW(
+            hkey,
+            w!("AccentColor"),
+            None,
+            None,
+            Some(&mut abgr as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(hkey);
+        if res == ERROR_SUCCESS {
+            let r = (abgr & 0xFF) as f32 / 255.0;
+            let g = ((abgr >> 8) & 0xFF) as f32 / 255.0;
+            let b = ((abgr >> 16) & 0xFF) as f32 / 255.0;
+            Some((r, g, b))
+        } else {
+            None
+        }
+    }
+}

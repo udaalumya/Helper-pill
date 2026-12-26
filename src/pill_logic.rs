@@ -92,19 +92,217 @@ pub enum EjectHit {
 
 const TOP_MARGIN_DIP: f32 = 10.0;
 
+pub const AMBER_ACCENT_RGB: (f32, f32, f32) = (0.96, 0.62, 0.04);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PillPalette {
+    pub bg: Rgba,
+    pub bg_hover: Rgba,
+    pub border: Rgba,
+    pub text_primary: Rgba,
+    pub text_secondary: Rgba,
+    pub tab_active_bg: Rgba,
+    pub row_hover_bg: Rgba,
+    pub btn_bg: Rgba,
+    pub btn_disabled_bg: Rgba,
+    pub accent: Rgba,
+    pub accent_text: Rgba,
+    pub danger_bg: Rgba,
+    pub danger_text: Rgba,
+}
+
+pub fn relative_luminance(rgb: (f32, f32, f32)) -> f32 {
+    0.2126 * rgb.0 + 0.7152 * rgb.1 + 0.0722 * rgb.2
+}
+
+/// Picks dark or light text so labels on top of an accent-filled control always stay readable.
+pub fn contrast_text_on_color(rgb: (f32, f32, f32)) -> Rgba {
+    if relative_luminance(rgb) > 0.45 {
+        Rgba {
+            r: 0.08,
+            g: 0.09,
+            b: 0.11,
+            a: 1.0,
+        }
+    } else {
+        Rgba {
+            r: 0.98,
+            g: 0.98,
+            b: 0.99,
+            a: 1.0,
+        }
+    }
+}
+
+/// Resolves high-contrast colors for Dark or Light theme with any accent RGB.
+pub fn resolve_palette(is_light: bool, accent_rgb: (f32, f32, f32)) -> PillPalette {
+    let accent = Rgba {
+        r: accent_rgb.0.clamp(0.0, 1.0),
+        g: accent_rgb.1.clamp(0.0, 1.0),
+        b: accent_rgb.2.clamp(0.0, 1.0),
+        a: 1.0,
+    };
+    let accent_text = contrast_text_on_color((accent.r, accent.g, accent.b));
+    let danger_bg = Rgba {
+        r: 0.84,
+        g: 0.22,
+        b: 0.22,
+        a: 0.90,
+    };
+    let danger_text = Rgba {
+        r: 0.99,
+        g: 0.99,
+        b: 0.99,
+        a: 1.0,
+    };
+
+    if is_light {
+        PillPalette {
+            bg: Rgba {
+                r: 0.96,
+                g: 0.96,
+                b: 0.97,
+                a: 0.95,
+            },
+            bg_hover: Rgba {
+                r: 0.98,
+                g: 0.98,
+                b: 0.99,
+                a: 0.97,
+            },
+            border: Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.14,
+            },
+            text_primary: Rgba {
+                r: 0.10,
+                g: 0.11,
+                b: 0.14,
+                a: 1.0,
+            },
+            text_secondary: Rgba {
+                r: 0.36,
+                g: 0.39,
+                b: 0.44,
+                a: 1.0,
+            },
+            tab_active_bg: Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.09,
+            },
+            row_hover_bg: Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.06,
+            },
+            btn_bg: Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.08,
+            },
+            btn_disabled_bg: Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.03,
+            },
+            accent,
+            accent_text,
+            danger_bg,
+            danger_text,
+        }
+    } else {
+        PillPalette {
+            bg: Rgba {
+                r: 0.10,
+                g: 0.11,
+                b: 0.14,
+                a: 0.94,
+            },
+            bg_hover: Rgba {
+                r: 0.12,
+                g: 0.13,
+                b: 0.16,
+                a: 0.97,
+            },
+            border: Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.16,
+            },
+            text_primary: Rgba {
+                r: 0.95,
+                g: 0.96,
+                b: 0.98,
+                a: 1.0,
+            },
+            text_secondary: Rgba {
+                r: 0.64,
+                g: 0.68,
+                b: 0.74,
+                a: 1.0,
+            },
+            tab_active_bg: Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.14,
+            },
+            row_hover_bg: Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.09,
+            },
+            btn_bg: Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.11,
+            },
+            btn_disabled_bg: Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.04,
+            },
+            accent,
+            accent_text,
+            danger_bg,
+            danger_text,
+        }
+    }
+}
+
 /// Converts DIPs to physical pixels at the given DPI (96 = 100%, 144 = 150%).
 pub fn dip_to_px(dip: f32, dpi: u32) -> i32 {
     let safe_dpi = if dpi == 0 { 96 } else { dpi };
     (dip * (safe_dpi as f32 / 96.0)).round() as i32
 }
 
-/// Computes the top-centre pill geometry for a monitor rect, DPI, tab, and item count.
-pub fn compute_pill_geometry_for_tab(
+/// Computes the top-centre pill geometry for a monitor rect, DPI, tab, item count, and size scale.
+pub fn compute_pill_geometry_scaled(
     monitor: Rect,
     dpi: u32,
     expanded: bool,
     tab: PillTab,
     item_count: usize,
+    size_scale: f32,
 ) -> PillGeometry {
     let (width_dip, height_dip, corner_radius_dip) = if expanded {
         match tab {
@@ -140,8 +338,10 @@ pub fn compute_pill_geometry_for_tab(
         )
     };
 
-    let width_px = dip_to_px(width_dip, dpi);
-    let height_px = dip_to_px(height_dip, dpi);
+    let s = if size_scale > 0.0 { size_scale } else { 1.0 };
+    let eff_dpi = (dpi.max(96) as f32 * s).round() as u32;
+    let width_px = dip_to_px(width_dip, eff_dpi);
+    let height_px = dip_to_px(height_dip, eff_dpi);
     let top_margin_px = dip_to_px(TOP_MARGIN_DIP, dpi);
 
     let x = monitor.left + (monitor.width() - width_px) / 2;
@@ -156,6 +356,17 @@ pub fn compute_pill_geometry_for_tab(
         height_dip,
         corner_radius_dip,
     }
+}
+
+/// Convenience wrapper at 1.0x size scale.
+pub fn compute_pill_geometry_for_tab(
+    monitor: Rect,
+    dpi: u32,
+    expanded: bool,
+    tab: PillTab,
+    item_count: usize,
+) -> PillGeometry {
+    compute_pill_geometry_scaled(monitor, dpi, expanded, tab, item_count, 1.0)
 }
 
 /// Convenience wrapper for Recent tab geometry.
@@ -472,5 +683,27 @@ mod tests {
         assert!(is_shell_desktop_class("WorkerW"));
         assert!(is_shell_desktop_class("Shell_TrayWnd"));
         assert!(!is_shell_desktop_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn palette_keeps_text_readable_across_themes_and_accents() {
+        let dark = resolve_palette(false, AMBER_ACCENT_RGB);
+        assert!(
+            relative_luminance((dark.text_primary.r, dark.text_primary.g, dark.text_primary.b))
+                > 0.8
+        );
+        assert!(relative_luminance((dark.bg.r, dark.bg.g, dark.bg.b)) < 0.2);
+
+        let light = resolve_palette(true, AMBER_ACCENT_RGB);
+        assert!(
+            relative_luminance((light.text_primary.r, light.text_primary.g, light.text_primary.b))
+                < 0.2
+        );
+        assert!(relative_luminance((light.bg.r, light.bg.g, light.bg.b)) > 0.8);
+
+        let on_bright = contrast_text_on_color((0.96, 0.85, 0.20));
+        assert!(on_bright.r < 0.2);
+        let on_dark = contrast_text_on_color((0.10, 0.25, 0.65));
+        assert!(on_dark.r > 0.9);
     }
 }

@@ -66,29 +66,33 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDI_APPLICATION, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
     MSG, SM_CXDRAG, SM_CYDRAG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::eject_check::{EjectCheckResult, RemovableDrive};
 use crate::pill_logic::{
-    compute_pill_geometry_for_tab, hit_test_eject, hit_test_recent_file_row, hit_test_slow_pc,
+    compute_pill_geometry_for_tab, compute_pill_geometry_scaled, hit_test_eject,
+    hit_test_recent_file_row, hit_test_slow_pc,
     hit_test_tab_bar, hit_test_tidy_action, hit_test_tidy_row, is_rect_covering_monitor,
-    is_shell_desktop_class, should_hide_for_fullscreen, EjectHit, PillGeometry, PillTab, Rect,
-    SlowPcHit, TidyAction, EJECT_LIST_TOP_DIP, EJECT_ROW_HEIGHT_DIP, MAX_RECENT_FILES,
-    MAX_TIDY_VISIBLE, RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP, SLOW_CPU_TOP_DIP,
-    SLOW_MEM_TOP_DIP, SLOW_ROW_HEIGHT_DIP,
+    is_shell_desktop_class, resolve_palette, should_hide_for_fullscreen, EjectHit, PillGeometry,
+    PillPalette, PillTab, Rect, Rgba, SlowPcHit, TidyAction, AMBER_ACCENT_RGB, EJECT_LIST_TOP_DIP,
+    EJECT_ROW_HEIGHT_DIP, MAX_RECENT_FILES, MAX_TIDY_VISIBLE, RECENT_LIST_TOP_DIP,
+    RECENT_ROW_HEIGHT_DIP, SLOW_CPU_TOP_DIP, SLOW_MEM_TOP_DIP, SLOW_ROW_HEIGHT_DIP,
 };
 use crate::recent_files::{
     format_relative_age, format_size, scan_recent_files, FolderSource, RecentFile,
 };
-use crate::settings::{load_settings, save_settings, HoverDelay, OpenMode, Settings};
+use crate::settings::{
+    load_settings, save_settings, AccentMode, HoverDelay, OpenMode, PillOpacity, PillSize,
+    Settings, ThemeMode,
+};
 use crate::shell_ops::{
     check_and_try_eject, close_app_gracefully, discover_known_folders, drag_drop_file,
-    is_start_with_windows_enabled, list_removable_drives, open_file, set_start_with_windows,
-    start_folder_watcher,
+    get_windows_accent_rgb, is_start_with_windows_enabled, is_windows_light_theme,
+    list_removable_drives, open_file, set_start_with_windows, start_folder_watcher,
 };
 use crate::slow_pc::{sample_slow_pc, AppUsage, SlowPcReport};
 use crate::tidy_up::{
@@ -114,6 +118,26 @@ const IDM_DELAY_NORMAL: u32 = 1021;
 const IDM_DELAY_RELAXED: u32 = 1022;
 const IDM_HIDE_FULLSCREEN: u32 = 1030;
 const IDM_START_WITH_WINDOWS: u32 = 1031;
+const IDM_THEME_DARK: u32 = 1040;
+const IDM_THEME_LIGHT: u32 = 1041;
+const IDM_THEME_FOLLOW: u32 = 1042;
+const IDM_ACCENT_AMBER: u32 = 1050;
+const IDM_ACCENT_WINDOWS: u32 = 1051;
+const IDM_SIZE_SMALL: u32 = 1060;
+const IDM_SIZE_NORMAL: u32 = 1061;
+const IDM_SIZE_LARGE: u32 = 1062;
+const IDM_OPACITY_100: u32 = 1070;
+const IDM_OPACITY_90: u32 = 1071;
+const IDM_OPACITY_80: u32 = 1072;
+
+fn to_d2d_color(c: Rgba) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }
+}
 
 struct PendingClose {
     app_name: String,
@@ -322,6 +346,7 @@ impl PillApp {
 
         let mut settings = load_settings();
         settings.start_with_windows = is_start_with_windows_enabled();
+        let _ = visual.SetOpacity(settings.opacity.alpha());
 
         Ok(Self {
             hwnd,
@@ -370,15 +395,29 @@ impl PillApp {
         })
     }}
 
+    fn current_palette(&self) -> PillPalette {
+        let is_light = match self.settings.theme {
+            ThemeMode::Dark => false,
+            ThemeMode::Light => true,
+            ThemeMode::FollowWindows => is_windows_light_theme(),
+        };
+        let accent_rgb = match self.settings.accent {
+            AccentMode::Amber => AMBER_ACCENT_RGB,
+            AccentMode::WindowsAccent => get_windows_accent_rgb().unwrap_or(AMBER_ACCENT_RGB),
+        };
+        resolve_palette(is_light, accent_rgb)
+    }
+
     unsafe fn draw(&self) -> Result<()> { unsafe {
         let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
         let mut offset = POINT::default();
         let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
 
-        dc.SetDpi(self.dpi as f32, self.dpi as f32);
+        let eff_dpi = self.dpi.max(96) as f32 * self.settings.size.scale();
+        dc.SetDpi(eff_dpi, eff_dpi);
         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-        let dip_scale = 96.0 / self.dpi.max(96) as f32;
+        let dip_scale = 96.0 / eff_dpi;
         dc.SetTransform(&Matrix3x2::translation(
             offset.x as f32 * dip_scale,
             offset.y as f32 * dip_scale,
@@ -391,6 +430,7 @@ impl PillApp {
             a: 0.0,
         }));
 
+        let pal = self.current_palette();
         let w = self.geom.width_dip;
         let h = self.geom.height_dip;
         let r = self.geom.corner_radius_dip;
@@ -406,45 +446,15 @@ impl PillApp {
             radiusY: r,
         };
 
-        let bg_color = if self.hovered {
-            D2D1_COLOR_F {
-                r: 0.12,
-                g: 0.13,
-                b: 0.16,
-                a: 0.96,
-            }
-        } else {
-            D2D1_COLOR_F {
-                r: 0.10,
-                g: 0.11,
-                b: 0.14,
-                a: 0.92,
-            }
-        };
+        let bg_color = to_d2d_color(if self.hovered { pal.bg_hover } else { pal.bg });
         let bg_brush = dc.CreateSolidColorBrush(&bg_color, None)?;
         dc.FillRoundedRectangle(&pill_rect, &bg_brush);
 
-        let border_brush = dc.CreateSolidColorBrush(
-            &D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: if self.hovered { 0.22 } else { 0.14 },
-            },
-            None,
-        )?;
+        let border_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.border), None)?;
         dc.DrawRoundedRectangle(&pill_rect, &border_brush, 1.0, None);
 
         // Status indicator dot
-        let dot_brush = dc.CreateSolidColorBrush(
-            &D2D1_COLOR_F {
-                r: 0.20,
-                g: 0.83,
-                b: 0.60,
-                a: 1.0,
-            },
-            None,
-        )?;
+        let dot_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.accent), None)?;
         let dot_center_y = if self.hovered { 20.0 } else { h / 2.0 };
         dc.FillEllipse(
             &D2D1_ELLIPSE {
@@ -458,25 +468,8 @@ impl PillApp {
             &dot_brush,
         );
 
-        // Title or tab bar
-        let text_brush = dc.CreateSolidColorBrush(
-            &D2D1_COLOR_F {
-                r: 0.95,
-                g: 0.96,
-                b: 0.98,
-                a: 1.0,
-            },
-            None,
-        )?;
-        let sub_brush = dc.CreateSolidColorBrush(
-            &D2D1_COLOR_F {
-                r: 0.64,
-                g: 0.68,
-                b: 0.74,
-                a: 1.0,
-            },
-            None,
-        )?;
+        let text_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.text_primary), None)?;
+        let sub_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.text_secondary), None)?;
 
         if !self.hovered {
             let title: Vec<u16> = "Helper Pill".encode_utf16().collect();
@@ -495,15 +488,8 @@ impl PillApp {
                 Default::default(),
             );
         } else {
-            let tab_active_bg = dc.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.14,
-                },
-                None,
-            )?;
+            let tab_active_bg =
+                dc.CreateSolidColorBrush(&to_d2d_color(pal.tab_active_bg), None)?;
 
             let recent_rect = D2D_RECT_F {
                 left: 30.0,
@@ -647,15 +633,8 @@ impl PillApp {
                             Default::default(),
                         );
                     } else {
-                        let hover_brush = dc.CreateSolidColorBrush(
-                            &D2D1_COLOR_F {
-                                r: 1.0,
-                                g: 1.0,
-                                b: 1.0,
-                                a: 0.09,
-                            },
-                            None,
-                        )?;
+                        let hover_brush =
+                            dc.CreateSolidColorBrush(&to_d2d_color(pal.row_hover_bg), None)?;
                         let now = SystemTime::now();
 
                         for (idx, item) in self.recent_files.iter().enumerate() {
@@ -719,42 +698,13 @@ impl PillApp {
                 }
 
                 PillTab::TidyUp => {
-                    let accent_brush = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 0.20,
-                            g: 0.83,
-                            b: 0.60,
-                            a: 1.0,
-                        },
-                        None,
-                    )?;
-                    let btn_bg = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.11,
-                        },
-                        None,
-                    )?;
-                    let btn_disabled = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.04,
-                        },
-                        None,
-                    )?;
-                    let hover_brush = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.09,
-                        },
-                        None,
-                    )?;
+                    let accent_brush =
+                        dc.CreateSolidColorBrush(&to_d2d_color(pal.accent), None)?;
+                    let btn_bg = dc.CreateSolidColorBrush(&to_d2d_color(pal.btn_bg), None)?;
+                    let btn_disabled =
+                        dc.CreateSolidColorBrush(&to_d2d_color(pal.btn_disabled_bg), None)?;
+                    let hover_brush =
+                        dc.CreateSolidColorBrush(&to_d2d_color(pal.row_hover_bg), None)?;
 
                     if self.tidy_items.is_empty() {
                         let msg = self
@@ -945,24 +895,11 @@ impl PillApp {
                 }
 
                 PillTab::SlowPc => {
-                    let btn_bg = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.11,
-                        },
-                        None,
-                    )?;
-                    let danger_bg = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 0.86,
-                            g: 0.25,
-                            b: 0.25,
-                            a: 0.78,
-                        },
-                        None,
-                    )?;
+                    let btn_bg = dc.CreateSolidColorBrush(&to_d2d_color(pal.btn_bg), None)?;
+                    let danger_bg =
+                        dc.CreateSolidColorBrush(&to_d2d_color(pal.danger_bg), None)?;
+                    let danger_text =
+                        dc.CreateSolidColorBrush(&to_d2d_color(pal.danger_text), None)?;
 
                     let summary = if self.slow_loading {
                         "Checking CPU & memory..."
@@ -1084,7 +1021,7 @@ impl PillApp {
                             &confirm_lbl,
                             &self.center_format,
                             &confirm_rect,
-                            &text_brush,
+                            &danger_text,
                             Default::default(),
                             Default::default(),
                         );
@@ -1146,24 +1083,11 @@ impl PillApp {
                 }
 
                 PillTab::Eject => {
-                    let btn_bg = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.11,
-                        },
-                        None,
-                    )?;
-                    let danger_bg = dc.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 0.86,
-                            g: 0.25,
-                            b: 0.25,
-                            a: 0.78,
-                        },
-                        None,
-                    )?;
+                    let btn_bg = dc.CreateSolidColorBrush(&to_d2d_color(pal.btn_bg), None)?;
+                    let danger_bg =
+                        dc.CreateSolidColorBrush(&to_d2d_color(pal.danger_bg), None)?;
+                    let danger_text =
+                        dc.CreateSolidColorBrush(&to_d2d_color(pal.danger_text), None)?;
 
                     if let Some(drive) = self.eject_drives.get(self.eject_drive_idx).or_else(|| self.eject_drives.first()) {
                         let text = if self.eject_drives.len() > 1 {
@@ -1379,7 +1303,7 @@ impl PillApp {
                             &confirm_lbl,
                             &self.center_format,
                             &confirm_rect,
-                            &text_brush,
+                            &danger_text,
                             Default::default(),
                             Default::default(),
                         );
@@ -1448,12 +1372,13 @@ impl PillApp {
             PillTab::TidyUp => self.tidy_items.len(),
             PillTab::SlowPc | PillTab::Eject => 0,
         };
-        self.geom = compute_pill_geometry_for_tab(
+        self.geom = compute_pill_geometry_scaled(
             monitor,
             self.dpi,
             self.hovered,
             self.active_tab,
             count,
+            self.settings.size.scale(),
         );
 
         SetWindowPos(
@@ -1774,8 +1699,8 @@ pub fn run() -> Result<()> {
             SWP_NOACTIVATE,
         )?;
 
-        let app = Box::new(PillApp::new(hwnd, dpi, geom)?);
-        app.draw()?;
+        let mut app = Box::new(PillApp::new(hwnd, dpi, geom)?);
+        let _ = app.update_layout_and_redraw();
 
         let app_ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
@@ -1851,7 +1776,7 @@ unsafe extern "system" fn wnd_proc(
             if app.hovered {
                 let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let scale = 96.0 / app.dpi.max(96) as f32;
+                let scale = 96.0 / (app.dpi.max(96) as f32 * app.settings.size.scale());
                 let x_dip = x_px as f32 * scale;
                 let y_dip = y_px as f32 * scale;
 
@@ -2164,7 +2089,8 @@ unsafe extern "system" fn wnd_proc(
                     app.open_timer_active = true;
                 }
             } else {
-                let y_dip = y_px as f32 * 96.0 / app.dpi.max(96) as f32;
+                let y_dip =
+                    y_px as f32 * 96.0 / (app.dpi.max(96) as f32 * app.settings.size.scale());
                 let new_row = match app.active_tab {
                     PillTab::Recent => hit_test_recent_file_row(y_dip, app.recent_files.len()),
                     PillTab::TidyUp => hit_test_tidy_row(y_dip, app.tidy_items.len()),
@@ -2276,6 +2202,17 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             if app.hovered && app.active_tab == PillTab::Eject {
+                let _ = app.draw();
+            }
+            LRESULT(0)
+        }
+
+        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            if matches!(
+                app.settings.theme,
+                ThemeMode::FollowWindows
+            ) || matches!(app.settings.accent, AccentMode::WindowsAccent)
+            {
                 let _ = app.draw();
             }
             LRESULT(0)
@@ -2495,11 +2432,123 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &mut PillApp) { unsafe {
         w!("Hide in fullscreen"),
     );
 
+    let Ok(appearance_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(menu);
+        return;
+    };
+    let Ok(theme_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(appearance_menu);
+        let _ = DestroyMenu(menu);
+        return;
+    };
+    let Ok(accent_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(theme_menu);
+        let _ = DestroyMenu(appearance_menu);
+        let _ = DestroyMenu(menu);
+        return;
+    };
+    let Ok(size_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(accent_menu);
+        let _ = DestroyMenu(theme_menu);
+        let _ = DestroyMenu(appearance_menu);
+        let _ = DestroyMenu(menu);
+        return;
+    };
+    let Ok(opacity_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(size_menu);
+        let _ = DestroyMenu(accent_menu);
+        let _ = DestroyMenu(theme_menu);
+        let _ = DestroyMenu(appearance_menu);
+        let _ = DestroyMenu(menu);
+        return;
+    };
+
+    let _ = AppendMenuW(
+        theme_menu,
+        check_flag(app.settings.theme == ThemeMode::Dark),
+        IDM_THEME_DARK as usize,
+        w!("Dark"),
+    );
+    let _ = AppendMenuW(
+        theme_menu,
+        check_flag(app.settings.theme == ThemeMode::Light),
+        IDM_THEME_LIGHT as usize,
+        w!("Light"),
+    );
+    let _ = AppendMenuW(
+        theme_menu,
+        check_flag(app.settings.theme == ThemeMode::FollowWindows),
+        IDM_THEME_FOLLOW as usize,
+        w!("Follow Windows"),
+    );
+
+    let _ = AppendMenuW(
+        accent_menu,
+        check_flag(app.settings.accent == AccentMode::Amber),
+        IDM_ACCENT_AMBER as usize,
+        w!("Amber"),
+    );
+    let _ = AppendMenuW(
+        accent_menu,
+        check_flag(app.settings.accent == AccentMode::WindowsAccent),
+        IDM_ACCENT_WINDOWS as usize,
+        w!("Windows accent"),
+    );
+
+    let _ = AppendMenuW(
+        size_menu,
+        check_flag(app.settings.size == PillSize::Small),
+        IDM_SIZE_SMALL as usize,
+        w!("Small"),
+    );
+    let _ = AppendMenuW(
+        size_menu,
+        check_flag(app.settings.size == PillSize::Normal),
+        IDM_SIZE_NORMAL as usize,
+        w!("Normal"),
+    );
+    let _ = AppendMenuW(
+        size_menu,
+        check_flag(app.settings.size == PillSize::Large),
+        IDM_SIZE_LARGE as usize,
+        w!("Large"),
+    );
+
+    let _ = AppendMenuW(
+        opacity_menu,
+        check_flag(app.settings.opacity == PillOpacity::Full),
+        IDM_OPACITY_100 as usize,
+        w!("100%"),
+    );
+    let _ = AppendMenuW(
+        opacity_menu,
+        check_flag(app.settings.opacity == PillOpacity::Ninety),
+        IDM_OPACITY_90 as usize,
+        w!("90%"),
+    );
+    let _ = AppendMenuW(
+        opacity_menu,
+        check_flag(app.settings.opacity == PillOpacity::Eighty),
+        IDM_OPACITY_80 as usize,
+        w!("80%"),
+    );
+
+    let _ = AppendMenuW(appearance_menu, MF_POPUP, theme_menu.0 as usize, w!("Theme"));
+    let _ = AppendMenuW(appearance_menu, MF_POPUP, accent_menu.0 as usize, w!("Accent"));
+    let _ = AppendMenuW(appearance_menu, MF_POPUP, size_menu.0 as usize, w!("Size"));
+    let _ = AppendMenuW(appearance_menu, MF_POPUP, opacity_menu.0 as usize, w!("Opacity"));
+
     let _ = AppendMenuW(
         menu,
         MF_POPUP,
         behaviour_menu.0 as usize,
         w!("Behaviour"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_POPUP,
+        appearance_menu.0 as usize,
+        w!("Appearance"),
     );
     let _ = AppendMenuW(
         menu,
@@ -2564,6 +2613,61 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &mut PillApp) { unsafe {
                 app.settings.start_with_windows = target;
                 save_settings(&app.settings);
             }
+        }
+        IDM_THEME_DARK => {
+            app.settings.theme = ThemeMode::Dark;
+            save_settings(&app.settings);
+            let _ = app.draw();
+        }
+        IDM_THEME_LIGHT => {
+            app.settings.theme = ThemeMode::Light;
+            save_settings(&app.settings);
+            let _ = app.draw();
+        }
+        IDM_THEME_FOLLOW => {
+            app.settings.theme = ThemeMode::FollowWindows;
+            save_settings(&app.settings);
+            let _ = app.draw();
+        }
+        IDM_ACCENT_AMBER => {
+            app.settings.accent = AccentMode::Amber;
+            save_settings(&app.settings);
+            let _ = app.draw();
+        }
+        IDM_ACCENT_WINDOWS => {
+            app.settings.accent = AccentMode::WindowsAccent;
+            save_settings(&app.settings);
+            let _ = app.draw();
+        }
+        IDM_SIZE_SMALL => {
+            app.settings.size = PillSize::Small;
+            save_settings(&app.settings);
+            let _ = app.update_layout_and_redraw();
+        }
+        IDM_SIZE_NORMAL => {
+            app.settings.size = PillSize::Normal;
+            save_settings(&app.settings);
+            let _ = app.update_layout_and_redraw();
+        }
+        IDM_SIZE_LARGE => {
+            app.settings.size = PillSize::Large;
+            save_settings(&app.settings);
+            let _ = app.update_layout_and_redraw();
+        }
+        IDM_OPACITY_100 => {
+            app.settings.opacity = PillOpacity::Full;
+            save_settings(&app.settings);
+            let _ = app.visual.SetOpacity(app.settings.opacity.alpha());
+        }
+        IDM_OPACITY_90 => {
+            app.settings.opacity = PillOpacity::Ninety;
+            save_settings(&app.settings);
+            let _ = app.visual.SetOpacity(app.settings.opacity.alpha());
+        }
+        IDM_OPACITY_80 => {
+            app.settings.opacity = PillOpacity::Eighty;
+            save_settings(&app.settings);
+            let _ = app.visual.SetOpacity(app.settings.opacity.alpha());
         }
         _ => {}
     }

@@ -14,6 +14,53 @@ pub enum HoverDelay {
     Relaxed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Dark,
+    Light,
+    FollowWindows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentMode {
+    Amber,
+    WindowsAccent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillSize {
+    Small,
+    Normal,
+    Large,
+}
+
+impl PillSize {
+    pub fn scale(self) -> f32 {
+        match self {
+            PillSize::Small => 0.88,
+            PillSize::Normal => 1.0,
+            PillSize::Large => 1.15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillOpacity {
+    Full,
+    Ninety,
+    Eighty,
+}
+
+impl PillOpacity {
+    pub fn alpha(self) -> f32 {
+        match self {
+            PillOpacity::Full => 1.0,
+            PillOpacity::Ninety => 0.90,
+            PillOpacity::Eighty => 0.80,
+        }
+    }
+}
+
 impl HoverDelay {
     pub fn open_ms(self) -> u32 {
         match self {
@@ -38,6 +85,10 @@ pub struct Settings {
     pub delay: HoverDelay,
     pub hide_in_fullscreen: bool,
     pub start_with_windows: bool,
+    pub theme: ThemeMode,
+    pub accent: AccentMode,
+    pub size: PillSize,
+    pub opacity: PillOpacity,
 }
 
 impl Default for Settings {
@@ -47,6 +98,10 @@ impl Default for Settings {
             delay: HoverDelay::Normal,
             hide_in_fullscreen: true,
             start_with_windows: false,
+            theme: ThemeMode::Dark,
+            accent: AccentMode::Amber,
+            size: PillSize::Normal,
+            opacity: PillOpacity::Full,
         }
     }
 }
@@ -90,6 +145,29 @@ pub fn parse_settings(text: &str) -> Settings {
                 "false" => settings.start_with_windows = false,
                 _ => {}
             },
+            "theme" => match val {
+                "dark" => settings.theme = ThemeMode::Dark,
+                "light" => settings.theme = ThemeMode::Light,
+                "follow_windows" => settings.theme = ThemeMode::FollowWindows,
+                _ => {}
+            },
+            "accent" => match val {
+                "amber" => settings.accent = AccentMode::Amber,
+                "windows" => settings.accent = AccentMode::WindowsAccent,
+                _ => {}
+            },
+            "size" => match val {
+                "small" => settings.size = PillSize::Small,
+                "normal" => settings.size = PillSize::Normal,
+                "large" => settings.size = PillSize::Large,
+                _ => {}
+            },
+            "opacity" => match val {
+                "100" => settings.opacity = PillOpacity::Full,
+                "90" => settings.opacity = PillOpacity::Ninety,
+                "80" => settings.opacity = PillOpacity::Eighty,
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -106,8 +184,27 @@ pub fn serialize_settings(settings: &Settings) -> String {
         HoverDelay::Normal => "normal",
         HoverDelay::Relaxed => "relaxed",
     };
+    let theme = match settings.theme {
+        ThemeMode::Dark => "dark",
+        ThemeMode::Light => "light",
+        ThemeMode::FollowWindows => "follow_windows",
+    };
+    let accent = match settings.accent {
+        AccentMode::Amber => "amber",
+        AccentMode::WindowsAccent => "windows",
+    };
+    let size = match settings.size {
+        PillSize::Small => "small",
+        PillSize::Normal => "normal",
+        PillSize::Large => "large",
+    };
+    let opacity = match settings.opacity {
+        PillOpacity::Full => "100",
+        PillOpacity::Ninety => "90",
+        PillOpacity::Eighty => "80",
+    };
     format!(
-        "open_on={open_on}\ndelay={delay}\nhide_in_fullscreen={}\nstart_with_windows={}\n",
+        "open_on={open_on}\ndelay={delay}\nhide_in_fullscreen={}\nstart_with_windows={}\ntheme={theme}\naccent={accent}\nsize={size}\nopacity={opacity}\n",
         settings.hide_in_fullscreen, settings.start_with_windows
     )
 }
@@ -154,6 +251,10 @@ mod tests {
             delay: HoverDelay::Relaxed,
             hide_in_fullscreen: false,
             start_with_windows: true,
+            theme: ThemeMode::FollowWindows,
+            accent: AccentMode::WindowsAccent,
+            size: PillSize::Large,
+            opacity: PillOpacity::Eighty,
         };
         save_settings_to(&path, &custom).unwrap();
         let loaded = load_settings_from(&path);
@@ -167,12 +268,16 @@ mod tests {
         let missing = std::env::temp_dir().join("nonexistent_helper_pill_settings_12345.txt");
         assert_eq!(load_settings_from(&missing), Settings::default());
 
-        let damaged = "\0\0not_valid_line\nopen_on=bogus\ndelay=fast\nhide_in_fullscreen=maybe\nstart_with_windows=nope\n";
+        let damaged = "\0\0not_valid_line\nopen_on=bogus\ndelay=fast\nhide_in_fullscreen=maybe\nstart_with_windows=nope\ntheme=neon\naccent=windows\nsize=giant\nopacity=90\n";
         let parsed = parse_settings(damaged);
         assert_eq!(parsed.open_mode, OpenMode::Hover);
         assert_eq!(parsed.delay, HoverDelay::Fast);
         assert!(parsed.hide_in_fullscreen);
         assert!(!parsed.start_with_windows);
+        assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert_eq!(parsed.accent, AccentMode::WindowsAccent);
+        assert_eq!(parsed.size, PillSize::Normal);
+        assert_eq!(parsed.opacity, PillOpacity::Ninety);
     }
 
     #[test]
