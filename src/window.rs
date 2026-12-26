@@ -87,7 +87,8 @@ use crate::recent_files::{
 use crate::settings::{load_settings, save_settings, HoverDelay, OpenMode, Settings};
 use crate::shell_ops::{
     check_and_try_eject, close_app_gracefully, discover_known_folders, drag_drop_file,
-    list_removable_drives, open_file, start_folder_watcher,
+    is_start_with_windows_enabled, list_removable_drives, open_file, set_start_with_windows,
+    start_folder_watcher,
 };
 use crate::slow_pc::{sample_slow_pc, AppUsage, SlowPcReport};
 use crate::tidy_up::{
@@ -112,6 +113,7 @@ const IDM_DELAY_FAST: u32 = 1020;
 const IDM_DELAY_NORMAL: u32 = 1021;
 const IDM_DELAY_RELAXED: u32 = 1022;
 const IDM_HIDE_FULLSCREEN: u32 = 1030;
+const IDM_START_WITH_WINDOWS: u32 = 1031;
 
 struct PendingClose {
     app_name: String,
@@ -318,7 +320,8 @@ impl PillApp {
         let recent_files = scan_recent_files(&known_folders, MAX_RECENT_FILES);
         let watcher = start_folder_watcher(&known_folders, hwnd, WM_APP_FILES_CHANGED);
 
-        let settings = load_settings();
+        let mut settings = load_settings();
+        settings.start_with_windows = is_start_with_windows_enabled();
 
         Ok(Self {
             hwnd,
@@ -2498,6 +2501,12 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &mut PillApp) { unsafe {
         behaviour_menu.0 as usize,
         w!("Behaviour"),
     );
+    let _ = AppendMenuW(
+        menu,
+        check_flag(app.settings.start_with_windows),
+        IDM_START_WITH_WINDOWS as usize,
+        w!("Start with Windows"),
+    );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT as usize, w!("Quit Helper Pill"));
 
@@ -2548,6 +2557,13 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &mut PillApp) { unsafe {
             app.settings.hide_in_fullscreen = !app.settings.hide_in_fullscreen;
             save_settings(&app.settings);
             app.check_fullscreen();
+        }
+        IDM_START_WITH_WINDOWS => {
+            let target = !app.settings.start_with_windows;
+            if set_start_with_windows(target) {
+                app.settings.start_with_windows = target;
+                save_settings(&app.settings);
+            }
         }
         _ => {}
     }

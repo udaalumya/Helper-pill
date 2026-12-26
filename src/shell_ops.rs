@@ -13,7 +13,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROPTYPE};
 use windows::Win32::Foundation::{
     CloseHandle, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
-    ERROR_MORE_DATA, HWND, LPARAM, MAX_PATH, S_OK, WPARAM,
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HWND, LPARAM, MAX_PATH, S_OK, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
@@ -30,6 +30,10 @@ use windows::Win32::System::Ioctl::{
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
     DROPEFFECT_MOVE, DROPEFFECT_NONE,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::System::RestartManager::{
     RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
@@ -583,5 +587,53 @@ fn query_recent_kernel_pnp_blockers() -> Vec<EjectBlocker> {
         }
         let _ = EvtClose(handle);
         blockers
+    }
+}
+
+const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE_NAME: PCWSTR = w!("HelperPill");
+
+/// Checks whether `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\HelperPill` exists.
+pub fn is_start_with_windows_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, None, KEY_READ, &mut hkey) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let res = RegQueryValueExW(hkey, RUN_VALUE_NAME, None, None, None, None);
+        let _ = RegCloseKey(hkey);
+        res == ERROR_SUCCESS
+    }
+}
+
+/// Adds or removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\HelperPill`
+/// without requiring administrator rights.
+pub fn set_start_with_windows(enabled: bool) -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, None, KEY_SET_VALUE, &mut hkey)
+            != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let ok = if enabled {
+            if let Ok(exe) = std::env::current_exe() {
+                let quoted = format!("\"{}\"", exe.display());
+                let wide = to_wide_null(&quoted);
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * size_of::<u16>(),
+                );
+                RegSetValueExW(hkey, RUN_VALUE_NAME, None, REG_SZ, Some(bytes)) == ERROR_SUCCESS
+            } else {
+                false
+            }
+        } else {
+            let res = RegDeleteValueW(hkey, RUN_VALUE_NAME);
+            res == ERROR_SUCCESS || res == ERROR_FILE_NOT_FOUND
+        };
+        let _ = RegCloseKey(hkey);
+        ok
     }
 }

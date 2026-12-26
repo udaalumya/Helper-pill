@@ -37,6 +37,7 @@ pub struct Settings {
     pub open_mode: OpenMode,
     pub delay: HoverDelay,
     pub hide_in_fullscreen: bool,
+    pub start_with_windows: bool,
 }
 
 impl Default for Settings {
@@ -45,6 +46,7 @@ impl Default for Settings {
             open_mode: OpenMode::Hover,
             delay: HoverDelay::Normal,
             hide_in_fullscreen: true,
+            start_with_windows: false,
         }
     }
 }
@@ -83,6 +85,11 @@ pub fn parse_settings(text: &str) -> Settings {
                 "false" => settings.hide_in_fullscreen = false,
                 _ => {}
             },
+            "start_with_windows" => match val {
+                "true" => settings.start_with_windows = true,
+                "false" => settings.start_with_windows = false,
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -100,8 +107,8 @@ pub fn serialize_settings(settings: &Settings) -> String {
         HoverDelay::Relaxed => "relaxed",
     };
     format!(
-        "open_on={open_on}\ndelay={delay}\nhide_in_fullscreen={}\n",
-        settings.hide_in_fullscreen
+        "open_on={open_on}\ndelay={delay}\nhide_in_fullscreen={}\nstart_with_windows={}\n",
+        settings.hide_in_fullscreen, settings.start_with_windows
     )
 }
 
@@ -146,6 +153,7 @@ mod tests {
             open_mode: OpenMode::Click,
             delay: HoverDelay::Relaxed,
             hide_in_fullscreen: false,
+            start_with_windows: true,
         };
         save_settings_to(&path, &custom).unwrap();
         let loaded = load_settings_from(&path);
@@ -159,11 +167,12 @@ mod tests {
         let missing = std::env::temp_dir().join("nonexistent_helper_pill_settings_12345.txt");
         assert_eq!(load_settings_from(&missing), Settings::default());
 
-        let damaged = "\0\0not_valid_line\nopen_on=bogus\ndelay=fast\nhide_in_fullscreen=maybe\n";
+        let damaged = "\0\0not_valid_line\nopen_on=bogus\ndelay=fast\nhide_in_fullscreen=maybe\nstart_with_windows=nope\n";
         let parsed = parse_settings(damaged);
         assert_eq!(parsed.open_mode, OpenMode::Hover);
         assert_eq!(parsed.delay, HoverDelay::Fast);
         assert!(parsed.hide_in_fullscreen);
+        assert!(!parsed.start_with_windows);
     }
 
     #[test]
