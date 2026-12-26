@@ -661,6 +661,33 @@ pub fn is_windows_light_theme() -> bool {
     }
 }
 
+/// Reads `HKCU\...\Personalize\EnableTransparency` (defaults to true if missing).
+pub fn is_windows_transparency_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, None, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return true;
+        }
+        let mut val: u32 = 1;
+        let mut size: u32 = size_of::<u32>() as u32;
+        let res = RegQueryValueExW(
+            hkey,
+            w!("EnableTransparency"),
+            None,
+            None,
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(hkey);
+        if res == ERROR_SUCCESS {
+            val != 0
+        } else {
+            true
+        }
+    }
+}
+
 /// Reads `HKCU\Software\Microsoft\Windows\DWM\AccentColor` (`0xAABBGGRR`) as normalized `(r, g, b)`.
 pub fn get_windows_accent_rgb() -> Option<(f32, f32, f32)> {
     unsafe {

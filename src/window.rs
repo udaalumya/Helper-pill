@@ -12,7 +12,8 @@ use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionDrawingSurface, CompositionGraphicsDevice, Compositor, SpriteVisual,
+    CompositionDrawingSurface, CompositionGraphicsDevice, CompositionRoundedRectangleGeometry,
+    Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
@@ -32,7 +33,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_USE_HOSTBACKDROPBRUSH,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, PtInRect, MONITORINFO,
@@ -74,12 +77,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::eject_check::{EjectCheckResult, RemovableDrive};
 use crate::pill_logic::{
     compute_pill_geometry_for_tab, compute_pill_geometry_scaled, hit_test_eject,
-    hit_test_recent_file_row, hit_test_slow_pc,
-    hit_test_tab_bar, hit_test_tidy_action, hit_test_tidy_row, is_rect_covering_monitor,
-    is_shell_desktop_class, resolve_palette, should_hide_for_fullscreen, EjectHit, PillGeometry,
-    PillPalette, PillTab, Rect, Rgba, SlowPcHit, TidyAction, AMBER_ACCENT_RGB, EJECT_LIST_TOP_DIP,
-    EJECT_ROW_HEIGHT_DIP, MAX_RECENT_FILES, MAX_TIDY_VISIBLE, RECENT_LIST_TOP_DIP,
-    RECENT_ROW_HEIGHT_DIP, SLOW_CPU_TOP_DIP, SLOW_MEM_TOP_DIP, SLOW_ROW_HEIGHT_DIP,
+    hit_test_recent_file_row, hit_test_slow_pc, hit_test_tab_bar, hit_test_tidy_action,
+    hit_test_tidy_row, is_rect_covering_monitor, is_shell_desktop_class, resolve_palette_glass,
+    should_hide_for_fullscreen, EjectHit, PillGeometry, PillPalette, PillTab, Rect, Rgba,
+    SlowPcHit, TidyAction, AMBER_ACCENT_RGB, EJECT_LIST_TOP_DIP, EJECT_ROW_HEIGHT_DIP,
+    MAX_RECENT_FILES, MAX_TIDY_VISIBLE, RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP,
+    SLOW_CPU_TOP_DIP, SLOW_MEM_TOP_DIP, SLOW_ROW_HEIGHT_DIP,
 };
 use crate::recent_files::{
     format_relative_age, format_size, scan_recent_files, FolderSource, RecentFile,
@@ -93,7 +96,7 @@ use crate::settings_window::{
 use crate::shell_ops::{
     check_and_try_eject, close_app_gracefully, discover_known_folders, drag_drop_file,
     get_windows_accent_rgb, is_start_with_windows_enabled, is_windows_light_theme,
-    list_removable_drives, open_file, start_folder_watcher,
+    is_windows_transparency_enabled, list_removable_drives, open_file, start_folder_watcher,
 };
 use crate::slow_pc::{sample_slow_pc, AppUsage, SlowPcReport};
 use crate::tidy_up::{
@@ -163,6 +166,9 @@ struct PillApp {
     _dispatcher_queue: DispatcherQueueController,
     _compositor: Compositor,
     _target: DesktopWindowTarget,
+    root_visual: ContainerVisual,
+    backdrop_visual: Option<SpriteVisual>,
+    backdrop_geom: Option<CompositionRoundedRectangleGeometry>,
     _graphics_device: CompositionGraphicsDevice,
     surface: CompositionDrawingSurface,
     visual: SpriteVisual,
@@ -313,7 +319,38 @@ impl PillApp {
             x: initial_geom.width_px as f32,
             y: initial_geom.height_px as f32,
         })?;
-        target.SetRoot(&visual)?;
+
+        let root_visual = compositor.CreateContainerVisual()?;
+        let mut backdrop_visual = None;
+        let mut backdrop_geom = None;
+        if let Ok(backdrop_brush) = compositor.CreateHostBackdropBrush() {
+            if let (Ok(bv), Ok(geom)) = (
+                compositor.CreateSpriteVisual(),
+                compositor.CreateRoundedRectangleGeometry(),
+            ) {
+                let _ = geom.SetSize(Vector2 {
+                    x: initial_geom.width_px as f32,
+                    y: initial_geom.height_px as f32,
+                });
+                let _ = geom.SetCornerRadius(Vector2 {
+                    x: initial_geom.corner_radius_dip,
+                    y: initial_geom.corner_radius_dip,
+                });
+                if let Ok(clip) = compositor.CreateGeometricClipWithGeometry(&geom) {
+                    let _ = bv.SetClip(&clip);
+                }
+                let _ = bv.SetBrush(&backdrop_brush);
+                let _ = bv.SetSize(Vector2 {
+                    x: initial_geom.width_px as f32,
+                    y: initial_geom.height_px as f32,
+                });
+                let _ = root_visual.Children()?.InsertAtTop(&bv);
+                backdrop_visual = Some(bv);
+                backdrop_geom = Some(geom);
+            }
+        }
+        root_visual.Children()?.InsertAtTop(&visual)?;
+        target.SetRoot(&root_visual)?;
 
         let win_event_hook = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -331,7 +368,7 @@ impl PillApp {
 
         let mut settings = load_settings();
         settings.start_with_windows = is_start_with_windows_enabled();
-        let _ = visual.SetOpacity(settings.opacity.alpha());
+        let _ = root_visual.SetOpacity(settings.opacity.alpha());
 
         Ok(Self {
             hwnd,
@@ -366,6 +403,9 @@ impl PillApp {
             _dispatcher_queue: dispatcher_queue,
             _compositor: compositor,
             _target: target,
+            root_visual,
+            backdrop_visual,
+            backdrop_geom,
             _graphics_device: graphics_device,
             surface,
             visual,
@@ -381,6 +421,10 @@ impl PillApp {
         })
     }}
 
+    fn is_glass_active(&self) -> bool {
+        self.backdrop_visual.is_some() && is_windows_transparency_enabled()
+    }
+
     fn current_palette(&self) -> PillPalette {
         let is_light = match self.settings.theme {
             ThemeMode::Dark => false,
@@ -391,7 +435,7 @@ impl PillApp {
             AccentMode::Amber => AMBER_ACCENT_RGB,
             AccentMode::WindowsAccent => get_windows_accent_rgb().unwrap_or(AMBER_ACCENT_RGB),
         };
-        resolve_palette(is_light, accent_rgb)
+        resolve_palette_glass(is_light, accent_rgb, self.is_glass_active())
     }
 
     unsafe fn draw(&self) -> Result<()> { unsafe {
@@ -456,6 +500,12 @@ impl PillApp {
 
         let text_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.text_primary), None)?;
         let sub_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.text_secondary), None)?;
+        let divider_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.divider), None)?;
+        let tab_active_text =
+            dc.CreateSolidColorBrush(&to_d2d_color(pal.tab_active_text), None)?;
+        let accent_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.accent), None)?;
+        let accent_text_brush =
+            dc.CreateSolidColorBrush(&to_d2d_color(pal.accent_text), None)?;
 
         if !self.hovered {
             let title: Vec<u16> = "Helper Pill".encode_utf16().collect();
@@ -499,7 +549,7 @@ impl PillApp {
                 &self.center_format,
                 &recent_rect,
                 if self.active_tab == PillTab::Recent {
-                    &text_brush
+                    &tab_active_text
                 } else {
                     &sub_brush
                 },
@@ -529,7 +579,7 @@ impl PillApp {
                 &self.center_format,
                 &tidy_rect,
                 if self.active_tab == PillTab::TidyUp {
-                    &text_brush
+                    &tab_active_text
                 } else {
                     &sub_brush
                 },
@@ -559,7 +609,7 @@ impl PillApp {
                 &self.center_format,
                 &slow_rect,
                 if self.active_tab == PillTab::SlowPc {
-                    &text_brush
+                    &tab_active_text
                 } else {
                     &sub_brush
                 },
@@ -589,7 +639,7 @@ impl PillApp {
                 &self.center_format,
                 &eject_rect,
                 if self.active_tab == PillTab::Eject {
-                    &text_brush
+                    &tab_active_text
                 } else {
                     &sub_brush
                 },
@@ -679,13 +729,20 @@ impl PillApp {
                                 Default::default(),
                                 Default::default(),
                             );
+                            if idx + 1 < self.recent_files.len() {
+                                dc.DrawLine(
+                                    Vector2 { x: 16.0, y: row_bottom },
+                                    Vector2 { x: w - 16.0, y: row_bottom },
+                                    &divider_brush,
+                                    1.0,
+                                    None,
+                                );
+                            }
                         }
                     }
                 }
 
                 PillTab::TidyUp => {
-                    let accent_brush =
-                        dc.CreateSolidColorBrush(&to_d2d_color(pal.accent), None)?;
                     let btn_bg = dc.CreateSolidColorBrush(&to_d2d_color(pal.btn_bg), None)?;
                     let btn_disabled =
                         dc.CreateSolidColorBrush(&to_d2d_color(pal.btn_disabled_bg), None)?;
@@ -809,7 +866,7 @@ impl PillApp {
                             radiusX: 8.0,
                             radiusY: 8.0,
                         },
-                        if ticked_count > 0 { &btn_bg } else { &btn_disabled },
+                        if ticked_count > 0 { &accent_brush } else { &btn_disabled },
                     );
                     let move_lbl: Vec<u16> = if ticked_count > 0 {
                         format!("Move {ticked_count} to To review")
@@ -822,7 +879,11 @@ impl PillApp {
                         &move_lbl,
                         &self.center_format,
                         &move_rect,
-                        if ticked_count > 0 { &text_brush } else { &sub_brush },
+                        if ticked_count > 0 {
+                            &accent_text_brush
+                        } else {
+                            &sub_brush
+                        },
                         Default::default(),
                         Default::default(),
                     );
@@ -1048,7 +1109,7 @@ impl PillApp {
                                 radiusX: 8.0,
                                 radiusY: 8.0,
                             },
-                            &btn_bg,
+                            &accent_brush,
                         );
                         let ref_lbl: Vec<u16> = if self.slow_loading {
                             "Scanning..."
@@ -1061,7 +1122,7 @@ impl PillApp {
                             &ref_lbl,
                             &self.center_format,
                             &ref_rect,
-                            &text_brush,
+                            &accent_text_brush,
                             Default::default(),
                             Default::default(),
                         );
@@ -1132,14 +1193,14 @@ impl PillApp {
                                 radiusX: 8.0,
                                 radiusY: 8.0,
                             },
-                            &btn_bg,
+                            &accent_brush,
                         );
                         let ej_lbl: Vec<u16> = "Try Eject".encode_utf16().collect();
                         dc.DrawText(
                             &ej_lbl,
                             &self.center_format,
                             &ej_rect,
-                            &text_brush,
+                            &accent_text_brush,
                             Default::default(),
                             Default::default(),
                         );
@@ -1386,6 +1447,24 @@ impl PillApp {
             x: self.geom.width_px as f32,
             y: self.geom.height_px as f32,
         })?;
+
+        let glass = self.is_glass_active();
+        if let Some(bv) = &self.backdrop_visual {
+            let _ = bv.SetIsVisible(glass);
+            let _ = bv.SetSize(Vector2 {
+                x: self.geom.width_px as f32,
+                y: self.geom.height_px as f32,
+            });
+        }
+        if let Some(bg_geom) = &self.backdrop_geom {
+            let eff_scale = (self.dpi.max(96) as f32 / 96.0) * self.settings.size.scale();
+            let r_px = self.geom.corner_radius_dip * eff_scale;
+            let _ = bg_geom.SetSize(Vector2 {
+                x: self.geom.width_px as f32,
+                y: self.geom.height_px as f32,
+            });
+            let _ = bg_geom.SetCornerRadius(Vector2 { x: r_px, y: r_px });
+        }
 
         self.draw()
     }}
@@ -1646,6 +1725,7 @@ pub fn run() -> Result<()> {
 
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES(0x0002_0000),
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -1674,6 +1754,13 @@ pub fn run() -> Result<()> {
         )?;
 
         let dpi = GetDpiForWindow(hwnd);
+        let use_host_backdrop: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            &use_host_backdrop as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        );
         let geom = compute_pill_geometry_for_tab(monitor, dpi, false, PillTab::Recent, 0);
         SetWindowPos(
             hwnd,
@@ -2194,13 +2281,7 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
-            if matches!(
-                app.settings.theme,
-                ThemeMode::FollowWindows
-            ) || matches!(app.settings.accent, AccentMode::WindowsAccent)
-            {
-                let _ = app.draw();
-            }
+            let _ = app.update_layout_and_redraw();
             LRESULT(0)
         }
 
@@ -2212,7 +2293,7 @@ unsafe extern "system" fn wnd_proc(
                 let _ = KillTimer(Some(hwnd), OPEN_DELAY_TIMER_ID);
                 app.open_timer_active = false;
             }
-            let _ = app.visual.SetOpacity(app.settings.opacity.alpha());
+            let _ = app.root_visual.SetOpacity(app.settings.opacity.alpha());
             app.check_fullscreen();
             let _ = app.update_layout_and_redraw();
             LRESULT(0)

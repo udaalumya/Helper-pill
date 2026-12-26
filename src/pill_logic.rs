@@ -107,9 +107,11 @@ pub struct PillPalette {
     pub bg: Rgba,
     pub bg_hover: Rgba,
     pub border: Rgba,
+    pub divider: Rgba,
     pub text_primary: Rgba,
     pub text_secondary: Rgba,
     pub tab_active_bg: Rgba,
+    pub tab_active_text: Rgba,
     pub row_hover_bg: Rgba,
     pub btn_bg: Rgba,
     pub btn_disabled_bg: Rgba,
@@ -142,8 +144,12 @@ pub fn contrast_text_on_color(rgb: (f32, f32, f32)) -> Rgba {
     }
 }
 
-/// Resolves high-contrast colors for Dark or Light theme with any accent RGB.
-pub fn resolve_palette(is_light: bool, accent_rgb: (f32, f32, f32)) -> PillPalette {
+/// Resolves high-contrast colors for Dark or Light theme, with optional real glass tint.
+pub fn resolve_palette_glass(
+    is_light: bool,
+    accent_rgb: (f32, f32, f32),
+    glass_enabled: bool,
+) -> PillPalette {
     let accent = Rgba {
         r: accent_rgb.0.clamp(0.0, 1.0),
         g: accent_rgb.1.clamp(0.0, 1.0),
@@ -167,22 +173,28 @@ pub fn resolve_palette(is_light: bool, accent_rgb: (f32, f32, f32)) -> PillPalet
     if is_light {
         PillPalette {
             bg: Rgba {
-                r: 0.96,
+                r: 0.95,
                 g: 0.96,
-                b: 0.97,
-                a: 0.95,
+                b: 0.98,
+                a: if glass_enabled { 0.82 } else { 0.98 },
             },
             bg_hover: Rgba {
-                r: 0.98,
-                g: 0.98,
+                r: 0.96,
+                g: 0.97,
                 b: 0.99,
-                a: 0.97,
+                a: if glass_enabled { 0.86 } else { 0.99 },
             },
             border: Rgba {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
-                a: 0.14,
+                a: 0.16,
+            },
+            divider: Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.08,
             },
             text_primary: Rgba {
                 r: 0.10,
@@ -191,16 +203,22 @@ pub fn resolve_palette(is_light: bool, accent_rgb: (f32, f32, f32)) -> PillPalet
                 a: 1.0,
             },
             text_secondary: Rgba {
-                r: 0.36,
-                g: 0.39,
-                b: 0.44,
+                r: 0.34,
+                g: 0.37,
+                b: 0.42,
                 a: 1.0,
             },
             tab_active_bg: Rgba {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.09,
+                r: 0.10,
+                g: 0.11,
+                b: 0.14,
+                a: 0.92,
+            },
+            tab_active_text: Rgba {
+                r: 0.98,
+                g: 0.98,
+                b: 0.99,
+                a: 1.0,
             },
             row_hover_bg: Rgba {
                 r: 0.0,
@@ -212,13 +230,13 @@ pub fn resolve_palette(is_light: bool, accent_rgb: (f32, f32, f32)) -> PillPalet
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
-                a: 0.08,
+                a: 0.09,
             },
             btn_disabled_bg: Rgba {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
-                a: 0.03,
+                a: 0.04,
             },
             accent,
             accent_text,
@@ -228,40 +246,52 @@ pub fn resolve_palette(is_light: bool, accent_rgb: (f32, f32, f32)) -> PillPalet
     } else {
         PillPalette {
             bg: Rgba {
-                r: 0.10,
-                g: 0.11,
+                r: 0.08,
+                g: 0.10,
                 b: 0.14,
-                a: 0.94,
+                a: if glass_enabled { 0.74 } else { 0.98 },
             },
             bg_hover: Rgba {
-                r: 0.12,
-                g: 0.13,
+                r: 0.09,
+                g: 0.11,
                 b: 0.16,
-                a: 0.97,
+                a: if glass_enabled { 0.78 } else { 0.99 },
             },
             border: Rgba {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.16,
+                a: 0.20,
+            },
+            divider: Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.08,
             },
             text_primary: Rgba {
-                r: 0.95,
-                g: 0.96,
-                b: 0.98,
+                r: 0.96,
+                g: 0.97,
+                b: 0.99,
                 a: 1.0,
             },
             text_secondary: Rgba {
-                r: 0.64,
-                g: 0.68,
-                b: 0.74,
+                r: 0.68,
+                g: 0.72,
+                b: 0.78,
                 a: 1.0,
             },
             tab_active_bg: Rgba {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.14,
+                a: 0.94,
+            },
+            tab_active_text: Rgba {
+                r: 0.08,
+                g: 0.10,
+                b: 0.14,
+                a: 1.0,
             },
             row_hover_bg: Rgba {
                 r: 1.0,
@@ -273,13 +303,13 @@ pub fn resolve_palette(is_light: bool, accent_rgb: (f32, f32, f32)) -> PillPalet
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.11,
+                a: 0.12,
             },
             btn_disabled_bg: Rgba {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.04,
+                a: 0.05,
             },
             accent,
             accent_text,
@@ -287,6 +317,12 @@ pub fn resolve_palette(is_light: bool, accent_rgb: (f32, f32, f32)) -> PillPalet
             danger_text,
         }
     }
+}
+
+/// Convenience wrapper for solid-mode palette.
+#[allow(dead_code)]
+pub fn resolve_palette(is_light: bool, accent_rgb: (f32, f32, f32)) -> PillPalette {
+    resolve_palette_glass(is_light, accent_rgb, false)
 }
 
 /// Converts DIPs to physical pixels at the given DPI (96 = 100%, 144 = 150%).
