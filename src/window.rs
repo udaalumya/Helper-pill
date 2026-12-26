@@ -26,8 +26,9 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -69,14 +70,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::pill_logic::{
-    compute_pill_geometry_for_items, hit_test_recent_file_row, is_rect_covering_monitor,
-    is_shell_desktop_class, should_hide_for_fullscreen, PillGeometry, Rect, MAX_RECENT_FILES,
-    RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP,
+    compute_pill_geometry_for_tab, hit_test_recent_file_row, hit_test_tab_bar,
+    hit_test_tidy_action, hit_test_tidy_row, is_rect_covering_monitor, is_shell_desktop_class,
+    should_hide_for_fullscreen, PillGeometry, PillTab, Rect, TidyAction, MAX_RECENT_FILES,
+    MAX_TIDY_VISIBLE, RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP,
 };
 use crate::recent_files::{
     format_relative_age, format_size, scan_recent_files, FolderSource, RecentFile,
 };
 use crate::shell_ops::{discover_known_folders, drag_drop_file, open_file, start_folder_watcher};
+use crate::tidy_up::{
+    move_to_review, scan_downloads_tidy_up, undo_move_batch, MoveBatch, TidyCandidate, TidyReason,
+};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -91,6 +96,7 @@ struct PillApp {
     hwnd: HWND,
     dpi: u32,
     hovered: bool,
+    active_tab: PillTab,
     hovered_row: Option<usize>,
     drag_candidate: Option<(usize, i32, i32)>,
     tracking_leave: bool,
@@ -98,6 +104,10 @@ struct PillApp {
     geom: PillGeometry,
     known_folders: Vec<(FolderSource, PathBuf)>,
     recent_files: Vec<RecentFile>,
+    tidy_items: Vec<TidyCandidate>,
+    tidy_scanned: bool,
+    last_move_batch: Option<MoveBatch>,
+    tidy_status: Option<String>,
     _watcher: Option<RecommendedWatcher>,
 
     // Keep COM / WinRT objects alive for the lifetime of the window
@@ -111,6 +121,7 @@ struct PillApp {
     _d2d_device: ID2D1Device,
     _dwrite_factory: IDWriteFactory,
     title_format: IDWriteTextFormat,
+    center_format: IDWriteTextFormat,
     row_name_format: IDWriteTextFormat,
     subtitle_format: IDWriteTextFormat,
     win_event_hook: HWINEVENTHOOK,
@@ -168,6 +179,19 @@ impl PillApp {
         )?;
         title_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
         title_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+
+        let center_format = dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            11.5,
+            w!("en-us"),
+        )?;
+        center_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        center_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        center_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
 
         let row_name_format = dwrite_factory.CreateTextFormat(
             w!("Segoe UI Variable Text"),
@@ -246,6 +270,7 @@ impl PillApp {
             hwnd,
             dpi: initial_dpi,
             hovered: false,
+            active_tab: PillTab::Recent,
             hovered_row: None,
             drag_candidate: None,
             tracking_leave: false,
@@ -253,6 +278,10 @@ impl PillApp {
             geom: initial_geom,
             known_folders,
             recent_files,
+            tidy_items: Vec::new(),
+            tidy_scanned: false,
+            last_move_batch: None,
+            tidy_status: None,
             _watcher: watcher,
             _dispatcher_queue: dispatcher_queue,
             _compositor: compositor,
@@ -264,6 +293,7 @@ impl PillApp {
             _d2d_device: d2d_device,
             _dwrite_factory: dwrite_factory,
             title_format,
+            center_format,
             row_name_format,
             subtitle_format,
             win_event_hook,
@@ -358,7 +388,7 @@ impl PillApp {
             &dot_brush,
         );
 
-        // Title text
+        // Title or tab bar
         let text_brush = dc.CreateSolidColorBrush(
             &D2D1_COLOR_F {
                 r: 0.95,
@@ -368,129 +398,417 @@ impl PillApp {
             },
             None,
         )?;
-        let header_text = if self.hovered {
-            "Recent files  •  Click to open, drag to drop"
-        } else {
-            "Helper Pill"
-        };
-        let title: Vec<u16> = header_text.encode_utf16().collect();
-        let title_rect = if self.hovered {
-            D2D_RECT_F {
-                left: 30.0,
-                top: 8.0,
-                right: w - 16.0,
-                bottom: 32.0,
-            }
-        } else {
-            D2D_RECT_F {
+        let sub_brush = dc.CreateSolidColorBrush(
+            &D2D1_COLOR_F {
+                r: 0.64,
+                g: 0.68,
+                b: 0.74,
+                a: 1.0,
+            },
+            None,
+        )?;
+
+        if !self.hovered {
+            let title: Vec<u16> = "Helper Pill".encode_utf16().collect();
+            let title_rect = D2D_RECT_F {
                 left: 30.0,
                 top: 0.0,
                 right: w - 14.0,
                 bottom: h,
-            }
-        };
-        dc.DrawText(
-            &title,
-            &self.title_format,
-            &title_rect,
-            &text_brush,
-            Default::default(),
-            Default::default(),
-        );
-
-        if self.hovered {
-            let sub_brush = dc.CreateSolidColorBrush(
+            };
+            dc.DrawText(
+                &title,
+                &self.title_format,
+                &title_rect,
+                &text_brush,
+                Default::default(),
+                Default::default(),
+            );
+        } else {
+            let tab_active_bg = dc.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
-                    r: 0.64,
-                    g: 0.68,
-                    b: 0.74,
-                    a: 1.0,
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.14,
                 },
                 None,
             )?;
 
-            if self.recent_files.is_empty() {
-                let empty: Vec<u16> = "No recent files in Downloads, Desktop, or Screenshots"
-                    .encode_utf16()
-                    .collect();
-                let empty_rect = D2D_RECT_F {
-                    left: 16.0,
-                    top: RECENT_LIST_TOP_DIP,
-                    right: w - 16.0,
-                    bottom: h - 10.0,
-                };
-                dc.DrawText(
-                    &empty,
-                    &self.subtitle_format,
-                    &empty_rect,
-                    &sub_brush,
-                    Default::default(),
-                    Default::default(),
-                );
-            } else {
-                let hover_brush = dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.09,
+            let recent_rect = D2D_RECT_F {
+                left: 30.0,
+                top: 7.0,
+                right: 108.0,
+                bottom: 31.0,
+            };
+            if self.active_tab == PillTab::Recent {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: recent_rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
                     },
-                    None,
-                )?;
-                let now = SystemTime::now();
+                    &tab_active_bg,
+                );
+            }
+            let recent_lbl: Vec<u16> = "Recent".encode_utf16().collect();
+            dc.DrawText(
+                &recent_lbl,
+                &self.center_format,
+                &recent_rect,
+                if self.active_tab == PillTab::Recent {
+                    &text_brush
+                } else {
+                    &sub_brush
+                },
+                Default::default(),
+                Default::default(),
+            );
 
-                for (idx, item) in self.recent_files.iter().enumerate() {
-                    let row_top = RECENT_LIST_TOP_DIP + (idx as f32 * RECENT_ROW_HEIGHT_DIP);
-                    let row_bottom = row_top + RECENT_ROW_HEIGHT_DIP;
+            let tidy_rect = D2D_RECT_F {
+                left: 114.0,
+                top: 7.0,
+                right: 198.0,
+                bottom: 31.0,
+            };
+            if self.active_tab == PillTab::TidyUp {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: tidy_rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    &tab_active_bg,
+                );
+            }
+            let tidy_lbl: Vec<u16> = "Tidy-up".encode_utf16().collect();
+            dc.DrawText(
+                &tidy_lbl,
+                &self.center_format,
+                &tidy_rect,
+                if self.active_tab == PillTab::TidyUp {
+                    &text_brush
+                } else {
+                    &sub_brush
+                },
+                Default::default(),
+                Default::default(),
+            );
 
-                    if self.hovered_row == Some(idx) {
-                        let row_bg = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: 10.0,
-                                top: row_top + 1.0,
-                                right: w - 10.0,
-                                bottom: row_bottom - 1.0,
-                            },
-                            radiusX: 8.0,
-                            radiusY: 8.0,
+            match self.active_tab {
+                PillTab::Recent => {
+                    if self.recent_files.is_empty() {
+                        let empty: Vec<u16> =
+                            "No recent files in Downloads, Desktop, or Screenshots"
+                                .encode_utf16()
+                                .collect();
+                        let empty_rect = D2D_RECT_F {
+                            left: 16.0,
+                            top: RECENT_LIST_TOP_DIP,
+                            right: w - 16.0,
+                            bottom: h - 10.0,
                         };
-                        dc.FillRoundedRectangle(&row_bg, &hover_brush);
+                        dc.DrawText(
+                            &empty,
+                            &self.subtitle_format,
+                            &empty_rect,
+                            &sub_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    } else {
+                        let hover_brush = dc.CreateSolidColorBrush(
+                            &D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 0.09,
+                            },
+                            None,
+                        )?;
+                        let now = SystemTime::now();
+
+                        for (idx, item) in self.recent_files.iter().enumerate() {
+                            let row_top =
+                                RECENT_LIST_TOP_DIP + (idx as f32 * RECENT_ROW_HEIGHT_DIP);
+                            let row_bottom = row_top + RECENT_ROW_HEIGHT_DIP;
+
+                            if self.hovered_row == Some(idx) {
+                                let row_bg = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: 10.0,
+                                        top: row_top + 1.0,
+                                        right: w - 10.0,
+                                        bottom: row_bottom - 1.0,
+                                    },
+                                    radiusX: 8.0,
+                                    radiusY: 8.0,
+                                };
+                                dc.FillRoundedRectangle(&row_bg, &hover_brush);
+                            }
+
+                            let name_u16: Vec<u16> = item.name.encode_utf16().collect();
+                            let name_rect = D2D_RECT_F {
+                                left: 18.0,
+                                top: row_top + 4.0,
+                                right: w - 18.0,
+                                bottom: row_top + 22.0,
+                            };
+                            dc.DrawText(
+                                &name_u16,
+                                &self.row_name_format,
+                                &name_rect,
+                                &text_brush,
+                                Default::default(),
+                                Default::default(),
+                            );
+
+                            let meta = format!(
+                                "{}  •  {}  •  {}",
+                                item.source.label(),
+                                format_size(item.size_bytes),
+                                format_relative_age(now, item.modified)
+                            );
+                            let meta_u16: Vec<u16> = meta.encode_utf16().collect();
+                            let meta_rect = D2D_RECT_F {
+                                left: 18.0,
+                                top: row_top + 21.0,
+                                right: w - 18.0,
+                                bottom: row_bottom - 3.0,
+                            };
+                            dc.DrawText(
+                                &meta_u16,
+                                &self.subtitle_format,
+                                &meta_rect,
+                                &sub_brush,
+                                Default::default(),
+                                Default::default(),
+                            );
+                        }
+                    }
+                }
+
+                PillTab::TidyUp => {
+                    let accent_brush = dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 0.20,
+                            g: 0.83,
+                            b: 0.60,
+                            a: 1.0,
+                        },
+                        None,
+                    )?;
+                    let btn_bg = dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.11,
+                        },
+                        None,
+                    )?;
+                    let btn_disabled = dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.04,
+                        },
+                        None,
+                    )?;
+                    let hover_brush = dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.09,
+                        },
+                        None,
+                    )?;
+
+                    if self.tidy_items.is_empty() {
+                        let msg = self
+                            .tidy_status
+                            .as_deref()
+                            .unwrap_or("Downloads looks tidy — no old installers or duplicates");
+                        let msg_u16: Vec<u16> = msg.encode_utf16().collect();
+                        let msg_rect = D2D_RECT_F {
+                            left: 16.0,
+                            top: RECENT_LIST_TOP_DIP,
+                            right: w - 16.0,
+                            bottom: RECENT_LIST_TOP_DIP + 42.0,
+                        };
+                        dc.DrawText(
+                            &msg_u16,
+                            &self.subtitle_format,
+                            &msg_rect,
+                            &sub_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    } else {
+                        for (idx, item) in self.tidy_items.iter().take(MAX_TIDY_VISIBLE).enumerate() {
+                            let row_top =
+                                RECENT_LIST_TOP_DIP + (idx as f32 * RECENT_ROW_HEIGHT_DIP);
+                            let row_bottom = row_top + RECENT_ROW_HEIGHT_DIP;
+
+                            if self.hovered_row == Some(idx) {
+                                let row_bg = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: 10.0,
+                                        top: row_top + 1.0,
+                                        right: w - 10.0,
+                                        bottom: row_bottom - 1.0,
+                                    },
+                                    radiusX: 8.0,
+                                    radiusY: 8.0,
+                                };
+                                dc.FillRoundedRectangle(&row_bg, &hover_brush);
+                            }
+
+                            // Checkbox
+                            let box_rect = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: 18.0,
+                                    top: row_top + 13.0,
+                                    right: 34.0,
+                                    bottom: row_top + 29.0,
+                                },
+                                radiusX: 4.0,
+                                radiusY: 4.0,
+                            };
+                            if item.checked {
+                                dc.FillRoundedRectangle(&box_rect, &accent_brush);
+                            } else {
+                                dc.DrawRoundedRectangle(&box_rect, &sub_brush, 1.2, None);
+                            }
+
+                            let name_u16: Vec<u16> = item.name.encode_utf16().collect();
+                            let name_rect = D2D_RECT_F {
+                                left: 42.0,
+                                top: row_top + 4.0,
+                                right: w - 16.0,
+                                bottom: row_top + 22.0,
+                            };
+                            dc.DrawText(
+                                &name_u16,
+                                &self.row_name_format,
+                                &name_rect,
+                                &text_brush,
+                                Default::default(),
+                                Default::default(),
+                            );
+
+                            let reason_str = match &item.reason {
+                                TidyReason::OldInstaller { age_days } => {
+                                    format!("{age_days}d old installer")
+                                }
+                                TidyReason::Duplicate { original_name } => {
+                                    format!("Duplicate of {original_name}")
+                                }
+                            };
+                            let meta = format!("{}  •  {}", format_size(item.size_bytes), reason_str);
+                            let meta_u16: Vec<u16> = meta.encode_utf16().collect();
+                            let meta_rect = D2D_RECT_F {
+                                left: 42.0,
+                                top: row_top + 21.0,
+                                right: w - 16.0,
+                                bottom: row_bottom - 3.0,
+                            };
+                            dc.DrawText(
+                                &meta_u16,
+                                &self.subtitle_format,
+                                &meta_rect,
+                                &sub_brush,
+                                Default::default(),
+                                Default::default(),
+                            );
+                        }
                     }
 
-                    let name_u16: Vec<u16> = item.name.encode_utf16().collect();
-                    let name_rect = D2D_RECT_F {
-                        left: 18.0,
-                        top: row_top + 4.0,
-                        right: w - 18.0,
-                        bottom: row_top + 22.0,
+                    // Footer buttons
+                    let footer_top = h - 38.0;
+                    let footer_bottom = h - 10.0;
+                    let ticked_count = self.tidy_items.iter().filter(|c| c.checked).count();
+
+                    let move_rect = D2D_RECT_F {
+                        left: 12.0,
+                        top: footer_top,
+                        right: 172.0,
+                        bottom: footer_bottom,
                     };
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: move_rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        },
+                        if ticked_count > 0 { &btn_bg } else { &btn_disabled },
+                    );
+                    let move_lbl: Vec<u16> = if ticked_count > 0 {
+                        format!("Move {ticked_count} to To review")
+                    } else {
+                        "Move to To review".to_string()
+                    }
+                    .encode_utf16()
+                    .collect();
                     dc.DrawText(
-                        &name_u16,
-                        &self.row_name_format,
-                        &name_rect,
-                        &text_brush,
+                        &move_lbl,
+                        &self.center_format,
+                        &move_rect,
+                        if ticked_count > 0 { &text_brush } else { &sub_brush },
                         Default::default(),
                         Default::default(),
                     );
 
-                    let meta = format!(
-                        "{}  •  {}  •  {}",
-                        item.source.label(),
-                        format_size(item.size_bytes),
-                        format_relative_age(now, item.modified)
-                    );
-                    let meta_u16: Vec<u16> = meta.encode_utf16().collect();
-                    let meta_rect = D2D_RECT_F {
-                        left: 18.0,
-                        top: row_top + 21.0,
-                        right: w - 18.0,
-                        bottom: row_bottom - 3.0,
+                    let undo_enabled = self
+                        .last_move_batch
+                        .as_ref()
+                        .is_some_and(|b| !b.moves.is_empty());
+                    let undo_rect = D2D_RECT_F {
+                        left: 180.0,
+                        top: footer_top,
+                        right: 262.0,
+                        bottom: footer_bottom,
                     };
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: undo_rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        },
+                        if undo_enabled { &btn_bg } else { &btn_disabled },
+                    );
+                    let undo_lbl: Vec<u16> = "Undo".encode_utf16().collect();
                     dc.DrawText(
-                        &meta_u16,
-                        &self.subtitle_format,
-                        &meta_rect,
-                        &sub_brush,
+                        &undo_lbl,
+                        &self.center_format,
+                        &undo_rect,
+                        if undo_enabled { &text_brush } else { &sub_brush },
+                        Default::default(),
+                        Default::default(),
+                    );
+
+                    let rescan_rect = D2D_RECT_F {
+                        left: 270.0,
+                        top: footer_top,
+                        right: 348.0,
+                        bottom: footer_bottom,
+                    };
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rescan_rect,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        },
+                        &btn_bg,
+                    );
+                    let rescan_lbl: Vec<u16> = "Rescan".encode_utf16().collect();
+                    dc.DrawText(
+                        &rescan_lbl,
+                        &self.center_format,
+                        &rescan_rect,
+                        &text_brush,
                         Default::default(),
                         Default::default(),
                     );
@@ -505,11 +823,16 @@ impl PillApp {
 
     unsafe fn update_layout_and_redraw(&mut self) -> Result<()> { unsafe {
         let monitor = primary_monitor_rect();
-        self.geom = compute_pill_geometry_for_items(
+        let count = match self.active_tab {
+            PillTab::Recent => self.recent_files.len(),
+            PillTab::TidyUp => self.tidy_items.len(),
+        };
+        self.geom = compute_pill_geometry_for_tab(
             monitor,
             self.dpi,
             self.hovered,
-            self.recent_files.len(),
+            self.active_tab,
+            count,
         );
 
         SetWindowPos(
@@ -535,9 +858,23 @@ impl PillApp {
         self.draw()
     }}
 
+    fn downloads_dir(&self) -> Option<&PathBuf> {
+        self.known_folders
+            .iter()
+            .find(|(s, _)| *s == FolderSource::Downloads)
+            .map(|(_, p)| p)
+    }
+
+    unsafe fn refresh_tidy_up(&mut self) {
+        if let Some(dl) = self.downloads_dir().cloned() {
+            self.tidy_items = scan_downloads_tidy_up(&dl, SystemTime::now());
+            self.tidy_scanned = true;
+        }
+    }
+
     unsafe fn refresh_recent_files(&mut self) { unsafe {
         self.recent_files = scan_recent_files(&self.known_folders, MAX_RECENT_FILES);
-        if self.hovered {
+        if self.hovered && self.active_tab == PillTab::Recent {
             self.hovered_row = None;
             let _ = self.update_layout_and_redraw();
         }
@@ -602,7 +939,7 @@ pub fn run() -> Result<()> {
 
         let monitor = primary_monitor_rect();
         // Initial geometry at 96 DPI, then immediately refined once HWND exists.
-        let initial_geom = compute_pill_geometry_for_items(monitor, 96, false, 0);
+        let initial_geom = compute_pill_geometry_for_tab(monitor, 96, false, PillTab::Recent, 0);
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
@@ -620,7 +957,7 @@ pub fn run() -> Result<()> {
         )?;
 
         let dpi = GetDpiForWindow(hwnd);
-        let geom = compute_pill_geometry_for_items(monitor, dpi, false, 0);
+        let geom = compute_pill_geometry_for_tab(monitor, dpi, false, PillTab::Recent, 0);
         SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -699,12 +1036,92 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
 
         WM_LBUTTONDOWN => {
-            if app.hovered && !app.recent_files.is_empty() {
+            if app.hovered {
                 let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let y_dip = y_px as f32 * 96.0 / app.dpi.max(96) as f32;
-                if let Some(idx) = hit_test_recent_file_row(y_dip, app.recent_files.len()) {
-                    app.drag_candidate = Some((idx, x_px, y_px));
+                let scale = 96.0 / app.dpi.max(96) as f32;
+                let x_dip = x_px as f32 * scale;
+                let y_dip = y_px as f32 * scale;
+
+                if let Some(tab) = hit_test_tab_bar(x_dip, y_dip) {
+                    if tab != app.active_tab {
+                        app.active_tab = tab;
+                        app.hovered_row = None;
+                        app.drag_candidate = None;
+                        if tab == PillTab::TidyUp && !app.tidy_scanned {
+                            app.refresh_tidy_up();
+                        }
+                        let _ = app.update_layout_and_redraw();
+                    }
+                    return LRESULT(0);
+                }
+
+                match app.active_tab {
+                    PillTab::Recent if !app.recent_files.is_empty() => {
+                        if let Some(idx) = hit_test_recent_file_row(y_dip, app.recent_files.len()) {
+                            app.drag_candidate = Some((idx, x_px, y_px));
+                        }
+                    }
+                    PillTab::TidyUp => {
+                        if let Some(idx) = hit_test_tidy_row(y_dip, app.tidy_items.len()) {
+                            app.tidy_items[idx].checked = !app.tidy_items[idx].checked;
+                            let _ = app.draw();
+                        } else if let Some(action) =
+                            hit_test_tidy_action(x_dip, y_dip, app.geom.height_dip)
+                        {
+                            match action {
+                                TidyAction::MoveToReview => {
+                                    let paths: Vec<PathBuf> = app
+                                        .tidy_items
+                                        .iter()
+                                        .filter(|c| c.checked)
+                                        .map(|c| c.path.clone())
+                                        .collect();
+                                    if !paths.is_empty() {
+                                        if let Some(dl) = app.downloads_dir().cloned() {
+                                            if let Ok(batch) = move_to_review(&dl, &paths) {
+                                                let n = batch.moves.len();
+                                                app.last_move_batch = Some(batch);
+                                                app.tidy_status = Some(format!(
+                                                    "Moved {n} file(s) to Downloads\\To review"
+                                                ));
+                                                app.refresh_tidy_up();
+                                                app.recent_files = scan_recent_files(
+                                                    &app.known_folders,
+                                                    MAX_RECENT_FILES,
+                                                );
+                                                let _ = app.update_layout_and_redraw();
+                                            }
+                                        }
+                                    }
+                                }
+                                TidyAction::Undo => {
+                                    if let Some(batch) = app.last_move_batch.take() {
+                                        if let Some(dl) = app.downloads_dir().cloned() {
+                                            if let Ok(restored) = undo_move_batch(&dl, &batch) {
+                                                let n = restored.len();
+                                                app.tidy_status = Some(format!(
+                                                    "Restored {n} file(s) from To review"
+                                                ));
+                                                app.refresh_tidy_up();
+                                                app.recent_files = scan_recent_files(
+                                                    &app.known_folders,
+                                                    MAX_RECENT_FILES,
+                                                );
+                                                let _ = app.update_layout_and_redraw();
+                                            }
+                                        }
+                                    }
+                                }
+                                TidyAction::Rescan => {
+                                    app.tidy_status = None;
+                                    app.refresh_tidy_up();
+                                    let _ = app.update_layout_and_redraw();
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             LRESULT(0)
@@ -761,9 +1178,13 @@ unsafe extern "system" fn wnd_proc(
             if !app.hovered {
                 app.hovered = true;
                 app.refresh_recent_files();
+                let _ = app.update_layout_and_redraw();
             } else {
                 let y_dip = y_px as f32 * 96.0 / app.dpi.max(96) as f32;
-                let new_row = hit_test_recent_file_row(y_dip, app.recent_files.len());
+                let new_row = match app.active_tab {
+                    PillTab::Recent => hit_test_recent_file_row(y_dip, app.recent_files.len()),
+                    PillTab::TidyUp => hit_test_tidy_row(y_dip, app.tidy_items.len()),
+                };
                 if new_row != app.hovered_row {
                     app.hovered_row = new_row;
                     let _ = app.draw();
