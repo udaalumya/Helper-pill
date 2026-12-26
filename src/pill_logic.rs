@@ -33,9 +33,16 @@ const COLLAPSED_WIDTH_DIP: f32 = 148.0;
 const COLLAPSED_HEIGHT_DIP: f32 = 32.0;
 const COLLAPSED_RADIUS_DIP: f32 = 16.0;
 
-const EXPANDED_WIDTH_DIP: f32 = 320.0;
-const EXPANDED_HEIGHT_DIP: f32 = 76.0;
+const EXPANDED_WIDTH_DIP: f32 = 340.0;
+const EXPANDED_HEADER_DIP: f32 = 38.0;
+const EXPANDED_ROW_HEIGHT_DIP: f32 = 42.0;
+const EXPANDED_EMPTY_HEIGHT_DIP: f32 = 82.0;
+const EXPANDED_BOTTOM_PAD_DIP: f32 = 10.0;
 const EXPANDED_RADIUS_DIP: f32 = 18.0;
+
+pub const MAX_RECENT_FILES: usize = 5;
+pub const RECENT_LIST_TOP_DIP: f32 = EXPANDED_HEADER_DIP;
+pub const RECENT_ROW_HEIGHT_DIP: f32 = EXPANDED_ROW_HEIGHT_DIP;
 
 const TOP_MARGIN_DIP: f32 = 10.0;
 
@@ -45,10 +52,21 @@ pub fn dip_to_px(dip: f32, dpi: u32) -> i32 {
     (dip * (safe_dpi as f32 / 96.0)).round() as i32
 }
 
-/// Computes the top-centre pill geometry for a monitor rect and DPI.
-pub fn compute_pill_geometry(monitor: Rect, dpi: u32, expanded: bool) -> PillGeometry {
+/// Computes the top-centre pill geometry for a monitor rect, DPI, and recent-file count.
+pub fn compute_pill_geometry_for_items(
+    monitor: Rect,
+    dpi: u32,
+    expanded: bool,
+    item_count: usize,
+) -> PillGeometry {
     let (width_dip, height_dip, corner_radius_dip) = if expanded {
-        (EXPANDED_WIDTH_DIP, EXPANDED_HEIGHT_DIP, EXPANDED_RADIUS_DIP)
+        let clamped = item_count.min(MAX_RECENT_FILES);
+        let h = if clamped == 0 {
+            EXPANDED_EMPTY_HEIGHT_DIP
+        } else {
+            EXPANDED_HEADER_DIP + (clamped as f32 * EXPANDED_ROW_HEIGHT_DIP) + EXPANDED_BOTTOM_PAD_DIP
+        };
+        (EXPANDED_WIDTH_DIP, h, EXPANDED_RADIUS_DIP)
     } else {
         (
             COLLAPSED_WIDTH_DIP,
@@ -72,6 +90,25 @@ pub fn compute_pill_geometry(monitor: Rect, dpi: u32, expanded: bool) -> PillGeo
         width_dip,
         height_dip,
         corner_radius_dip,
+    }
+}
+
+/// Convenience wrapper for collapsed/default geometry.
+#[allow(dead_code)]
+pub fn compute_pill_geometry(monitor: Rect, dpi: u32, expanded: bool) -> PillGeometry {
+    compute_pill_geometry_for_items(monitor, dpi, expanded, 0)
+}
+
+/// Returns the index of the recent-file row at `y_dip`, if within bounds.
+pub fn hit_test_recent_file_row(y_dip: f32, item_count: usize) -> Option<usize> {
+    if item_count == 0 || y_dip < RECENT_LIST_TOP_DIP {
+        return None;
+    }
+    let idx = ((y_dip - RECENT_LIST_TOP_DIP) / RECENT_ROW_HEIGHT_DIP).floor() as usize;
+    if idx < item_count.min(MAX_RECENT_FILES) {
+        Some(idx)
+    } else {
+        None
     }
 }
 
@@ -125,11 +162,27 @@ mod tests {
         assert_eq!(g150.x, (1920 - 222) / 2);
         assert_eq!(g150.y, 15);
 
-        let expanded150 = compute_pill_geometry(monitor, 144, true);
-        assert_eq!(expanded150.width_px, 480);
-        assert_eq!(expanded150.height_px, 114);
-        assert_eq!(expanded150.x, (1920 - 480) / 2);
+        let expanded150 = compute_pill_geometry_for_items(monitor, 144, true, 3);
+        let expected_h_dip = EXPANDED_HEADER_DIP + 3.0 * EXPANDED_ROW_HEIGHT_DIP + EXPANDED_BOTTOM_PAD_DIP;
+        assert_eq!(expanded150.width_px, 510);
+        assert_eq!(expanded150.height_px, dip_to_px(expected_h_dip, 144));
+        assert_eq!(expanded150.x, (1920 - 510) / 2);
         assert_eq!(expanded150.y, 15);
+    }
+
+    #[test]
+    fn hit_test_recent_rows_respects_header_and_count() {
+        assert_eq!(hit_test_recent_file_row(10.0, 3), None);
+        assert_eq!(hit_test_recent_file_row(RECENT_LIST_TOP_DIP + 5.0, 3), Some(0));
+        assert_eq!(
+            hit_test_recent_file_row(RECENT_LIST_TOP_DIP + RECENT_ROW_HEIGHT_DIP + 2.0, 3),
+            Some(1)
+        );
+        assert_eq!(
+            hit_test_recent_file_row(RECENT_LIST_TOP_DIP + 3.0 * RECENT_ROW_HEIGHT_DIP + 1.0, 3),
+            None
+        );
+        assert_eq!(hit_test_recent_file_row(RECENT_LIST_TOP_DIP + 5.0, 0), None);
     }
 
     #[test]

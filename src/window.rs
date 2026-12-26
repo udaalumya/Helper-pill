@@ -1,6 +1,9 @@
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::PathBuf;
+use std::time::SystemTime;
 
+use notify::RecommendedWatcher;
 use windows::core::{w, Interface, Result};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Foundation::Size;
@@ -24,23 +27,27 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, PtInRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
 };
 use windows::Win32::System::WinRT::{
-    CreateDispatcherQueueController, DispatcherQueueOptions, RoInitialize,
-    DQTAT_COM_STA, DQTYPE_THREAD_CURRENT, RO_INIT_SINGLETHREADED,
+    CreateDispatcherQueueController, DispatcherQueueOptions, RoInitialize, DQTAT_COM_STA,
+    DQTYPE_THREAD_CURRENT, RO_INIT_SINGLETHREADED,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
@@ -49,27 +56,34 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-    EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
-    MA_NOACTIVATE, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT,
-    WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CREATESTRUCTW, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
+    IDI_APPLICATION, MA_NOACTIVATE, MF_STRING, MSG, SM_CXDRAG, SM_CYDRAG, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::pill_logic::{
-    compute_pill_geometry, is_rect_covering_monitor, is_shell_desktop_class,
-    should_hide_for_fullscreen, PillGeometry, Rect,
+    compute_pill_geometry_for_items, hit_test_recent_file_row, is_rect_covering_monitor,
+    is_shell_desktop_class, should_hide_for_fullscreen, PillGeometry, Rect, MAX_RECENT_FILES,
+    RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP,
 };
+use crate::recent_files::{
+    format_relative_age, format_size, scan_recent_files, FolderSource, RecentFile,
+};
+use crate::shell_ops::{discover_known_folders, drag_drop_file, open_file, start_folder_watcher};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_FOREGROUND_CHANGED: u32 = WM_APP + 2;
+const WM_APP_FILES_CHANGED: u32 = WM_APP + 3;
 const FULLSCREEN_TIMER_ID: usize = 1;
+const FILES_DEBOUNCE_TIMER_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 1;
 const IDM_QUIT: u32 = 1001;
 
@@ -77,9 +91,14 @@ struct PillApp {
     hwnd: HWND,
     dpi: u32,
     hovered: bool,
+    hovered_row: Option<usize>,
+    drag_candidate: Option<(usize, i32, i32)>,
     tracking_leave: bool,
     hidden_for_fullscreen: bool,
     geom: PillGeometry,
+    known_folders: Vec<(FolderSource, PathBuf)>,
+    recent_files: Vec<RecentFile>,
+    _watcher: Option<RecommendedWatcher>,
 
     // Keep COM / WinRT objects alive for the lifetime of the window
     _dispatcher_queue: DispatcherQueueController,
@@ -92,6 +111,7 @@ struct PillApp {
     _d2d_device: ID2D1Device,
     _dwrite_factory: IDWriteFactory,
     title_format: IDWriteTextFormat,
+    row_name_format: IDWriteTextFormat,
     subtitle_format: IDWriteTextFormat,
     win_event_hook: HWINEVENTHOOK,
 }
@@ -149,17 +169,39 @@ impl PillApp {
         title_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
         title_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
 
+        let row_name_format = dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.5,
+            w!("en-us"),
+        )?;
+        row_name_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        row_name_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        row_name_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        if let Ok(ellipsis) = dwrite_factory.CreateEllipsisTrimmingSign(&row_name_format) {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = row_name_format.SetTrimming(&trimming, Some(&ellipsis));
+        }
+
         let subtitle_format = dwrite_factory.CreateTextFormat(
             w!("Segoe UI Variable Text"),
             None,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            11.5,
+            11.0,
             w!("en-us"),
         )?;
         subtitle_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
         subtitle_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        subtitle_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
 
         let compositor = Compositor::new()?;
         let desktop_interop: ICompositorDesktopInterop = compositor.cast()?;
@@ -196,13 +238,22 @@ impl PillApp {
             WINEVENT_OUTOFCONTEXT,
         );
 
+        let known_folders = discover_known_folders();
+        let recent_files = scan_recent_files(&known_folders, MAX_RECENT_FILES);
+        let watcher = start_folder_watcher(&known_folders, hwnd, WM_APP_FILES_CHANGED);
+
         Ok(Self {
             hwnd,
             dpi: initial_dpi,
             hovered: false,
+            hovered_row: None,
+            drag_candidate: None,
             tracking_leave: false,
             hidden_for_fullscreen: false,
             geom: initial_geom,
+            known_folders,
+            recent_files,
+            _watcher: watcher,
             _dispatcher_queue: dispatcher_queue,
             _compositor: compositor,
             _target: target,
@@ -213,6 +264,7 @@ impl PillApp {
             _d2d_device: d2d_device,
             _dwrite_factory: dwrite_factory,
             title_format,
+            row_name_format,
             subtitle_format,
             win_event_hook,
         })
@@ -293,7 +345,7 @@ impl PillApp {
             },
             None,
         )?;
-        let dot_center_y = if self.hovered { 24.0 } else { h / 2.0 };
+        let dot_center_y = if self.hovered { 20.0 } else { h / 2.0 };
         dc.FillEllipse(
             &D2D1_ELLIPSE {
                 point: Vector2 {
@@ -316,13 +368,18 @@ impl PillApp {
             },
             None,
         )?;
-        let title: Vec<u16> = "Helper Pill".encode_utf16().collect();
+        let header_text = if self.hovered {
+            "Recent files  •  Click to open, drag to drop"
+        } else {
+            "Helper Pill"
+        };
+        let title: Vec<u16> = header_text.encode_utf16().collect();
         let title_rect = if self.hovered {
             D2D_RECT_F {
                 left: 30.0,
-                top: 10.0,
+                top: 8.0,
                 right: w - 16.0,
-                bottom: 38.0,
+                bottom: 32.0,
             }
         } else {
             D2D_RECT_F {
@@ -351,23 +408,94 @@ impl PillApp {
                 },
                 None,
             )?;
-            let sub: Vec<u16> = "Ready • Right-click tray icon to quit"
-                .encode_utf16()
-                .collect();
-            let sub_rect = D2D_RECT_F {
-                left: 30.0,
-                top: 36.0,
-                right: w - 16.0,
-                bottom: h - 12.0,
-            };
-            dc.DrawText(
-                &sub,
-                &self.subtitle_format,
-                &sub_rect,
-                &sub_brush,
-                Default::default(),
-                Default::default(),
-            );
+
+            if self.recent_files.is_empty() {
+                let empty: Vec<u16> = "No recent files in Downloads, Desktop, or Screenshots"
+                    .encode_utf16()
+                    .collect();
+                let empty_rect = D2D_RECT_F {
+                    left: 16.0,
+                    top: RECENT_LIST_TOP_DIP,
+                    right: w - 16.0,
+                    bottom: h - 10.0,
+                };
+                dc.DrawText(
+                    &empty,
+                    &self.subtitle_format,
+                    &empty_rect,
+                    &sub_brush,
+                    Default::default(),
+                    Default::default(),
+                );
+            } else {
+                let hover_brush = dc.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.09,
+                    },
+                    None,
+                )?;
+                let now = SystemTime::now();
+
+                for (idx, item) in self.recent_files.iter().enumerate() {
+                    let row_top = RECENT_LIST_TOP_DIP + (idx as f32 * RECENT_ROW_HEIGHT_DIP);
+                    let row_bottom = row_top + RECENT_ROW_HEIGHT_DIP;
+
+                    if self.hovered_row == Some(idx) {
+                        let row_bg = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: 10.0,
+                                top: row_top + 1.0,
+                                right: w - 10.0,
+                                bottom: row_bottom - 1.0,
+                            },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        dc.FillRoundedRectangle(&row_bg, &hover_brush);
+                    }
+
+                    let name_u16: Vec<u16> = item.name.encode_utf16().collect();
+                    let name_rect = D2D_RECT_F {
+                        left: 18.0,
+                        top: row_top + 4.0,
+                        right: w - 18.0,
+                        bottom: row_top + 22.0,
+                    };
+                    dc.DrawText(
+                        &name_u16,
+                        &self.row_name_format,
+                        &name_rect,
+                        &text_brush,
+                        Default::default(),
+                        Default::default(),
+                    );
+
+                    let meta = format!(
+                        "{}  •  {}  •  {}",
+                        item.source.label(),
+                        format_size(item.size_bytes),
+                        format_relative_age(now, item.modified)
+                    );
+                    let meta_u16: Vec<u16> = meta.encode_utf16().collect();
+                    let meta_rect = D2D_RECT_F {
+                        left: 18.0,
+                        top: row_top + 21.0,
+                        right: w - 18.0,
+                        bottom: row_bottom - 3.0,
+                    };
+                    dc.DrawText(
+                        &meta_u16,
+                        &self.subtitle_format,
+                        &meta_rect,
+                        &sub_brush,
+                        Default::default(),
+                        Default::default(),
+                    );
+                }
+            }
         }
 
         dc.SetTransform(&Matrix3x2::identity());
@@ -377,7 +505,12 @@ impl PillApp {
 
     unsafe fn update_layout_and_redraw(&mut self) -> Result<()> { unsafe {
         let monitor = primary_monitor_rect();
-        self.geom = compute_pill_geometry(monitor, self.dpi, self.hovered);
+        self.geom = compute_pill_geometry_for_items(
+            monitor,
+            self.dpi,
+            self.hovered,
+            self.recent_files.len(),
+        );
 
         SetWindowPos(
             self.hwnd,
@@ -400,6 +533,14 @@ impl PillApp {
         })?;
 
         self.draw()
+    }}
+
+    unsafe fn refresh_recent_files(&mut self) { unsafe {
+        self.recent_files = scan_recent_files(&self.known_folders, MAX_RECENT_FILES);
+        if self.hovered {
+            self.hovered_row = None;
+            let _ = self.update_layout_and_redraw();
+        }
     }}
 
     unsafe fn check_fullscreen(&mut self) { unsafe {
@@ -444,6 +585,7 @@ pub fn run() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         RoInitialize(RO_INIT_SINGLETHREADED)?;
+        let _ = OleInitialize(None);
 
         let hinstance = GetModuleHandleW(None)?;
         let class_name = w!("HelperPillWindowClass");
@@ -460,7 +602,7 @@ pub fn run() -> Result<()> {
 
         let monitor = primary_monitor_rect();
         // Initial geometry at 96 DPI, then immediately refined once HWND exists.
-        let initial_geom = compute_pill_geometry(monitor, 96, false);
+        let initial_geom = compute_pill_geometry_for_items(monitor, 96, false, 0);
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
@@ -478,7 +620,7 @@ pub fn run() -> Result<()> {
         )?;
 
         let dpi = GetDpiForWindow(hwnd);
-        let geom = compute_pill_geometry(monitor, dpi, false);
+        let geom = compute_pill_geometry_for_items(monitor, dpi, false, 0);
         SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -556,10 +698,56 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
 
-        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
-        | WM_MBUTTONUP => LRESULT(0),
+        WM_LBUTTONDOWN => {
+            if app.hovered && !app.recent_files.is_empty() {
+                let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let y_dip = y_px as f32 * 96.0 / app.dpi.max(96) as f32;
+                if let Some(idx) = hit_test_recent_file_row(y_dip, app.recent_files.len()) {
+                    app.drag_candidate = Some((idx, x_px, y_px));
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_LBUTTONUP => {
+            if let Some((idx, _, _)) = app.drag_candidate.take() {
+                if let Some(item) = app.recent_files.get(idx) {
+                    open_file(&item.path);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => LRESULT(0),
 
         WM_MOUSEMOVE => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+            if let Some((idx, sx, sy)) = app.drag_candidate {
+                let drag_x = GetSystemMetrics(SM_CXDRAG).max(4);
+                let drag_y = GetSystemMetrics(SM_CYDRAG).max(4);
+                if (x_px - sx).abs() >= drag_x || (y_px - sy).abs() >= drag_y {
+                    app.drag_candidate = None;
+                    if let Some(path) = app.recent_files.get(idx).map(|f| f.path.clone()) {
+                        let _ = drag_drop_file(&path);
+                    }
+                    let mut pt = POINT::default();
+                    let mut rect = RECT::default();
+                    let still_inside = GetCursorPos(&mut pt).is_ok()
+                        && GetWindowRect(hwnd, &mut rect).is_ok()
+                        && PtInRect(&rect, pt).as_bool();
+                    if !still_inside && app.hovered {
+                        app.hovered = false;
+                        app.hovered_row = None;
+                        app.tracking_leave = false;
+                        let _ = app.update_layout_and_redraw();
+                    }
+                    return LRESULT(0);
+                }
+            }
+
             if !app.tracking_leave {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -572,15 +760,24 @@ unsafe extern "system" fn wnd_proc(
             }
             if !app.hovered {
                 app.hovered = true;
-                let _ = app.update_layout_and_redraw();
+                app.refresh_recent_files();
+            } else {
+                let y_dip = y_px as f32 * 96.0 / app.dpi.max(96) as f32;
+                let new_row = hit_test_recent_file_row(y_dip, app.recent_files.len());
+                if new_row != app.hovered_row {
+                    app.hovered_row = new_row;
+                    let _ = app.draw();
+                }
             }
             LRESULT(0)
         }
 
         WM_MOUSELEAVE => {
             app.tracking_leave = false;
+            app.drag_candidate = None;
             if app.hovered {
                 app.hovered = false;
+                app.hovered_row = None;
                 let _ = app.update_layout_and_redraw();
             }
             LRESULT(0)
@@ -598,12 +795,20 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if wparam.0 == FULLSCREEN_TIMER_ID {
                 app.check_fullscreen();
+            } else if wparam.0 == FILES_DEBOUNCE_TIMER_ID {
+                let _ = KillTimer(Some(hwnd), FILES_DEBOUNCE_TIMER_ID);
+                app.refresh_recent_files();
             }
             LRESULT(0)
         }
 
         WM_APP_FOREGROUND_CHANGED => {
             app.check_fullscreen();
+            LRESULT(0)
+        }
+
+        WM_APP_FILES_CHANGED => {
+            SetTimer(Some(hwnd), FILES_DEBOUNCE_TIMER_ID, 250, None);
             LRESULT(0)
         }
 
