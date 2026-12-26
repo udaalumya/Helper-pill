@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use windows::core::{implement, w, BOOL, GUID, HRESULT, PCWSTR};
-use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, S_OK};
+use windows::Win32::Foundation::{
+    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM, S_OK, WPARAM,
+};
 use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
@@ -15,7 +17,10 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Screenshots, ILCreateFromPathW, ILFree,
     IShellFolder, SHBindToParent, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
+    SW_SHOWNORMAL, WM_CLOSE,
+};
 
 use crate::recent_files::FolderSource;
 
@@ -163,4 +168,42 @@ pub fn start_folder_watcher(
     }
 
     Some(watcher)
+}
+
+struct CloseTarget<'a> {
+    pids: &'a [u32],
+    posted: usize,
+}
+
+unsafe extern "system" fn enum_windows_close_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        let target = &mut *(lparam.0 as *mut CloseTarget<'_>);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && target.pids.contains(&pid) && IsWindowVisible(hwnd).as_bool() {
+            let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.0.is_null());
+            if !has_owner {
+                if PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
+                    target.posted += 1;
+                }
+            }
+        }
+        BOOL(1)
+    }
+}
+
+/// Asks an app's visible top-level windows to close normally via `WM_CLOSE`.
+/// Never force-kills; apps with unsaved work (like Notepad) will show their save prompt.
+pub fn close_app_gracefully(pids: &[u32]) -> usize {
+    if pids.is_empty() {
+        return 0;
+    }
+    let mut target = CloseTarget { pids, posted: 0 };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_windows_close_proc),
+            LPARAM(&mut target as *mut CloseTarget<'_> as isize),
+        );
+    }
+    target.posted
 }

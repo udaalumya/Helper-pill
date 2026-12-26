@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::time::SystemTime;
 
 use notify::RecommendedWatcher;
@@ -27,8 +28,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -70,15 +72,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::pill_logic::{
-    compute_pill_geometry_for_tab, hit_test_recent_file_row, hit_test_tab_bar,
+    compute_pill_geometry_for_tab, hit_test_recent_file_row, hit_test_slow_pc, hit_test_tab_bar,
     hit_test_tidy_action, hit_test_tidy_row, is_rect_covering_monitor, is_shell_desktop_class,
-    should_hide_for_fullscreen, PillGeometry, PillTab, Rect, TidyAction, MAX_RECENT_FILES,
-    MAX_TIDY_VISIBLE, RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP,
+    should_hide_for_fullscreen, PillGeometry, PillTab, Rect, SlowPcHit, TidyAction,
+    MAX_RECENT_FILES, MAX_TIDY_VISIBLE, RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP,
+    SLOW_CPU_TOP_DIP, SLOW_MEM_TOP_DIP, SLOW_ROW_HEIGHT_DIP,
 };
 use crate::recent_files::{
     format_relative_age, format_size, scan_recent_files, FolderSource, RecentFile,
 };
-use crate::shell_ops::{discover_known_folders, drag_drop_file, open_file, start_folder_watcher};
+use crate::shell_ops::{
+    close_app_gracefully, discover_known_folders, drag_drop_file, open_file, start_folder_watcher,
+};
+use crate::slow_pc::{sample_slow_pc, AppUsage, SlowPcReport};
 use crate::tidy_up::{
     move_to_review, scan_downloads_tidy_up, undo_move_batch, MoveBatch, TidyCandidate, TidyReason,
 };
@@ -87,10 +93,16 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_FOREGROUND_CHANGED: u32 = WM_APP + 2;
 const WM_APP_FILES_CHANGED: u32 = WM_APP + 3;
+const WM_APP_SLOW_PC_READY: u32 = WM_APP + 4;
 const FULLSCREEN_TIMER_ID: usize = 1;
 const FILES_DEBOUNCE_TIMER_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 1;
 const IDM_QUIT: u32 = 1001;
+
+struct PendingClose {
+    app_name: String,
+    pids: Vec<u32>,
+}
 
 struct PillApp {
     hwnd: HWND,
@@ -108,6 +120,10 @@ struct PillApp {
     tidy_scanned: bool,
     last_move_batch: Option<MoveBatch>,
     tidy_status: Option<String>,
+    slow_report: Option<SlowPcReport>,
+    slow_loading: bool,
+    slow_rx: Option<Receiver<SlowPcReport>>,
+    pending_close: Option<PendingClose>,
     _watcher: Option<RecommendedWatcher>,
 
     // Keep COM / WinRT objects alive for the lifetime of the window
@@ -124,6 +140,7 @@ struct PillApp {
     center_format: IDWriteTextFormat,
     row_name_format: IDWriteTextFormat,
     subtitle_format: IDWriteTextFormat,
+    wrap_format: IDWriteTextFormat,
     win_event_hook: HWINEVENTHOOK,
 }
 
@@ -227,6 +244,19 @@ impl PillApp {
         subtitle_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         subtitle_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
 
+        let wrap_format = dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            11.5,
+            w!("en-us"),
+        )?;
+        wrap_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        wrap_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        wrap_format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+
         let compositor = Compositor::new()?;
         let desktop_interop: ICompositorDesktopInterop = compositor.cast()?;
         let target = desktop_interop.CreateDesktopWindowTarget(hwnd, true)?;
@@ -282,6 +312,10 @@ impl PillApp {
             tidy_scanned: false,
             last_move_batch: None,
             tidy_status: None,
+            slow_report: None,
+            slow_loading: false,
+            slow_rx: None,
+            pending_close: None,
             _watcher: watcher,
             _dispatcher_queue: dispatcher_queue,
             _compositor: compositor,
@@ -296,6 +330,7 @@ impl PillApp {
             center_format,
             row_name_format,
             subtitle_format,
+            wrap_format,
             win_event_hook,
         })
     }}
@@ -438,7 +473,7 @@ impl PillApp {
             let recent_rect = D2D_RECT_F {
                 left: 30.0,
                 top: 7.0,
-                right: 108.0,
+                right: 104.0,
                 bottom: 31.0,
             };
             if self.active_tab == PillTab::Recent {
@@ -466,9 +501,9 @@ impl PillApp {
             );
 
             let tidy_rect = D2D_RECT_F {
-                left: 114.0,
+                left: 110.0,
                 top: 7.0,
-                right: 198.0,
+                right: 192.0,
                 bottom: 31.0,
             };
             if self.active_tab == PillTab::TidyUp {
@@ -487,6 +522,36 @@ impl PillApp {
                 &self.center_format,
                 &tidy_rect,
                 if self.active_tab == PillTab::TidyUp {
+                    &text_brush
+                } else {
+                    &sub_brush
+                },
+                Default::default(),
+                Default::default(),
+            );
+
+            let slow_rect = D2D_RECT_F {
+                left: 198.0,
+                top: 7.0,
+                right: 282.0,
+                bottom: 31.0,
+            };
+            if self.active_tab == PillTab::SlowPc {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: slow_rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    &tab_active_bg,
+                );
+            }
+            let slow_lbl: Vec<u16> = "Slow PC".encode_utf16().collect();
+            dc.DrawText(
+                &slow_lbl,
+                &self.center_format,
+                &slow_rect,
+                if self.active_tab == PillTab::SlowPc {
                     &text_brush
                 } else {
                     &sub_brush
@@ -813,6 +878,207 @@ impl PillApp {
                         Default::default(),
                     );
                 }
+
+                PillTab::SlowPc => {
+                    let btn_bg = dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.11,
+                        },
+                        None,
+                    )?;
+                    let danger_bg = dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 0.86,
+                            g: 0.25,
+                            b: 0.25,
+                            a: 0.78,
+                        },
+                        None,
+                    )?;
+
+                    let summary = if self.slow_loading {
+                        "Checking CPU & memory..."
+                    } else if let Some(rep) = &self.slow_report {
+                        rep.summary.as_str()
+                    } else {
+                        "Click Refresh to inspect apps."
+                    };
+                    let sum_u16: Vec<u16> = summary.encode_utf16().collect();
+                    let sum_rect = D2D_RECT_F {
+                        left: 16.0,
+                        top: 40.0,
+                        right: w - 16.0,
+                        bottom: 74.0,
+                    };
+                    dc.DrawText(
+                        &sum_u16,
+                        &self.wrap_format,
+                        &sum_rect,
+                        &text_brush,
+                        Default::default(),
+                        Default::default(),
+                    );
+
+                    if let Some(rep) = &self.slow_report {
+                        let mem_hdr: Vec<u16> = "Top Memory".encode_utf16().collect();
+                        dc.DrawText(
+                            &mem_hdr,
+                            &self.subtitle_format,
+                            &D2D_RECT_F {
+                                left: 16.0,
+                                top: 76.0,
+                                right: w - 16.0,
+                                bottom: SLOW_MEM_TOP_DIP,
+                            },
+                            &sub_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                        draw_slow_rows(
+                            &dc,
+                            &rep.top_memory,
+                            SLOW_MEM_TOP_DIP,
+                            w,
+                            true,
+                            &self.row_name_format,
+                            &self.center_format,
+                            &self.subtitle_format,
+                            &text_brush,
+                            &sub_brush,
+                            &btn_bg,
+                        );
+
+                        let cpu_hdr: Vec<u16> = "Top CPU".encode_utf16().collect();
+                        dc.DrawText(
+                            &cpu_hdr,
+                            &self.subtitle_format,
+                            &D2D_RECT_F {
+                                left: 16.0,
+                                top: 194.0,
+                                right: w - 16.0,
+                                bottom: SLOW_CPU_TOP_DIP,
+                            },
+                            &sub_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                        draw_slow_rows(
+                            &dc,
+                            &rep.top_cpu,
+                            SLOW_CPU_TOP_DIP,
+                            w,
+                            false,
+                            &self.row_name_format,
+                            &self.center_format,
+                            &self.subtitle_format,
+                            &text_brush,
+                            &sub_brush,
+                            &btn_bg,
+                        );
+                    }
+
+                    let footer_top = h - 40.0;
+                    let footer_bottom = h - 10.0;
+                    if let Some(pc) = &self.pending_close {
+                        let ask: Vec<u16> = format!("Close {}?", pc.app_name)
+                            .encode_utf16()
+                            .collect();
+                        dc.DrawText(
+                            &ask,
+                            &self.row_name_format,
+                            &D2D_RECT_F {
+                                left: 16.0,
+                                top: footer_top,
+                                right: 194.0,
+                                bottom: footer_bottom,
+                            },
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+
+                        let confirm_rect = D2D_RECT_F {
+                            left: 200.0,
+                            top: footer_top,
+                            right: 274.0,
+                            bottom: footer_bottom,
+                        };
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: confirm_rect,
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            },
+                            &danger_bg,
+                        );
+                        let confirm_lbl: Vec<u16> = "Confirm".encode_utf16().collect();
+                        dc.DrawText(
+                            &confirm_lbl,
+                            &self.center_format,
+                            &confirm_rect,
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+
+                        let cancel_rect = D2D_RECT_F {
+                            left: 280.0,
+                            top: footer_top,
+                            right: 348.0,
+                            bottom: footer_bottom,
+                        };
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: cancel_rect,
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            },
+                            &btn_bg,
+                        );
+                        let cancel_lbl: Vec<u16> = "Cancel".encode_utf16().collect();
+                        dc.DrawText(
+                            &cancel_lbl,
+                            &self.center_format,
+                            &cancel_rect,
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    } else {
+                        let ref_rect = D2D_RECT_F {
+                            left: 12.0,
+                            top: footer_top,
+                            right: 104.0,
+                            bottom: footer_bottom,
+                        };
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: ref_rect,
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            },
+                            &btn_bg,
+                        );
+                        let ref_lbl: Vec<u16> = if self.slow_loading {
+                            "Scanning..."
+                        } else {
+                            "Refresh"
+                        }
+                        .encode_utf16()
+                        .collect();
+                        dc.DrawText(
+                            &ref_lbl,
+                            &self.center_format,
+                            &ref_rect,
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    }
+                }
             }
         }
 
@@ -826,6 +1092,7 @@ impl PillApp {
         let count = match self.active_tab {
             PillTab::Recent => self.recent_files.len(),
             PillTab::TidyUp => self.tidy_items.len(),
+            PillTab::SlowPc => 0,
         };
         self.geom = compute_pill_geometry_for_tab(
             monitor,
@@ -872,6 +1139,28 @@ impl PillApp {
         }
     }
 
+    unsafe fn start_slow_pc_scan(&mut self) {
+        if self.slow_loading {
+            return;
+        }
+        self.slow_loading = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.slow_rx = Some(rx);
+        let hwnd_raw = self.hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let report = sample_slow_pc();
+            let _ = tx.send(report);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_APP_SLOW_PC_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
     unsafe fn refresh_recent_files(&mut self) { unsafe {
         self.recent_files = scan_recent_files(&self.known_folders, MAX_RECENT_FILES);
         if self.hovered && self.active_tab == PillTab::Recent {
@@ -916,6 +1205,89 @@ impl PillApp {
             }
         }
     }}
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_slow_rows(
+    dc: &ID2D1DeviceContext,
+    items: &[AppUsage],
+    top_dip: f32,
+    w: f32,
+    is_memory: bool,
+    name_format: &IDWriteTextFormat,
+    center_format: &IDWriteTextFormat,
+    sub_format: &IDWriteTextFormat,
+    text_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    sub_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    btn_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+) {
+    unsafe {
+        for (idx, item) in items.iter().take(3).enumerate() {
+            let row_top = top_dip + (idx as f32 * SLOW_ROW_HEIGHT_DIP);
+            let row_bottom = row_top + SLOW_ROW_HEIGHT_DIP;
+
+            let metric = if is_memory {
+                format_size(item.memory_bytes)
+            } else {
+                format!("{:.1}% CPU", item.cpu_percent)
+            };
+            let label = if item.pids.len() > 1 {
+                format!("{} ({})  •  {}", item.display_name, item.pids.len(), metric)
+            } else {
+                format!("{}  •  {}", item.display_name, metric)
+            };
+            let label_u16: Vec<u16> = label.encode_utf16().collect();
+            dc.DrawText(
+                &label_u16,
+                name_format,
+                &D2D_RECT_F {
+                    left: 16.0,
+                    top: row_top,
+                    right: w - 78.0,
+                    bottom: row_bottom,
+                },
+                text_brush,
+                Default::default(),
+                Default::default(),
+            );
+
+            let right_rect = D2D_RECT_F {
+                left: 288.0,
+                top: row_top + 4.0,
+                right: 348.0,
+                bottom: row_bottom - 4.0,
+            };
+            if item.is_system {
+                let sys_lbl: Vec<u16> = "System".encode_utf16().collect();
+                dc.DrawText(
+                    &sys_lbl,
+                    sub_format,
+                    &right_rect,
+                    sub_brush,
+                    Default::default(),
+                    Default::default(),
+                );
+            } else {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: right_rect,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    btn_bg,
+                );
+                let close_lbl: Vec<u16> = "Close".encode_utf16().collect();
+                dc.DrawText(
+                    &close_lbl,
+                    center_format,
+                    &right_rect,
+                    text_brush,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
+        }
+    }
 }
 
 pub fn run() -> Result<()> {
@@ -1048,8 +1420,11 @@ unsafe extern "system" fn wnd_proc(
                         app.active_tab = tab;
                         app.hovered_row = None;
                         app.drag_candidate = None;
+                        app.pending_close = None;
                         if tab == PillTab::TidyUp && !app.tidy_scanned {
                             app.refresh_tidy_up();
+                        } else if tab == PillTab::SlowPc && app.slow_report.is_none() {
+                            app.start_slow_pc_scan();
                         }
                         let _ = app.update_layout_and_redraw();
                     }
@@ -1121,6 +1496,69 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                     }
+                    PillTab::SlowPc => {
+                        let (mem_count, cpu_count) = app
+                            .slow_report
+                            .as_ref()
+                            .map(|r| (r.top_memory.len(), r.top_cpu.len()))
+                            .unwrap_or((0, 0));
+                        if let Some(hit) = hit_test_slow_pc(
+                            x_dip,
+                            y_dip,
+                            mem_count,
+                            cpu_count,
+                            app.pending_close.is_some(),
+                        ) {
+                            match hit {
+                                SlowPcHit::CloseMemoryRow(idx) => {
+                                    if let Some(item) = app
+                                        .slow_report
+                                        .as_ref()
+                                        .and_then(|r| r.top_memory.get(idx))
+                                    {
+                                        if !item.is_system {
+                                            app.pending_close = Some(PendingClose {
+                                                app_name: item.display_name.clone(),
+                                                pids: item.pids.clone(),
+                                            });
+                                            let _ = app.draw();
+                                        }
+                                    }
+                                }
+                                SlowPcHit::CloseCpuRow(idx) => {
+                                    if let Some(item) = app
+                                        .slow_report
+                                        .as_ref()
+                                        .and_then(|r| r.top_cpu.get(idx))
+                                    {
+                                        if !item.is_system {
+                                            app.pending_close = Some(PendingClose {
+                                                app_name: item.display_name.clone(),
+                                                pids: item.pids.clone(),
+                                            });
+                                            let _ = app.draw();
+                                        }
+                                    }
+                                }
+                                SlowPcHit::ConfirmClose => {
+                                    if let Some(pc) = app.pending_close.take() {
+                                        close_app_gracefully(&pc.pids);
+                                        app.start_slow_pc_scan();
+                                        let _ = app.draw();
+                                    }
+                                }
+                                SlowPcHit::CancelClose => {
+                                    app.pending_close = None;
+                                    let _ = app.draw();
+                                }
+                                SlowPcHit::Refresh => {
+                                    app.pending_close = None;
+                                    app.start_slow_pc_scan();
+                                    let _ = app.draw();
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1184,6 +1622,7 @@ unsafe extern "system" fn wnd_proc(
                 let new_row = match app.active_tab {
                     PillTab::Recent => hit_test_recent_file_row(y_dip, app.recent_files.len()),
                     PillTab::TidyUp => hit_test_tidy_row(y_dip, app.tidy_items.len()),
+                    PillTab::SlowPc => None,
                 };
                 if new_row != app.hovered_row {
                     app.hovered_row = new_row;
@@ -1230,6 +1669,19 @@ unsafe extern "system" fn wnd_proc(
 
         WM_APP_FILES_CHANGED => {
             SetTimer(Some(hwnd), FILES_DEBOUNCE_TIMER_ID, 250, None);
+            LRESULT(0)
+        }
+
+        WM_APP_SLOW_PC_READY => {
+            app.slow_loading = false;
+            if let Some(rx) = &app.slow_rx {
+                if let Ok(report) = rx.try_recv() {
+                    app.slow_report = Some(report);
+                }
+            }
+            if app.hovered && app.active_tab == PillTab::SlowPc {
+                let _ = app.draw();
+            }
             LRESULT(0)
         }
 

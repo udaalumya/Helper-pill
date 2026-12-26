@@ -46,10 +46,16 @@ pub const MAX_TIDY_VISIBLE: usize = 6;
 pub const RECENT_LIST_TOP_DIP: f32 = EXPANDED_HEADER_DIP;
 pub const RECENT_ROW_HEIGHT_DIP: f32 = EXPANDED_ROW_HEIGHT_DIP;
 
+pub const SLOW_PC_HEIGHT_DIP: f32 = 358.0;
+pub const SLOW_MEM_TOP_DIP: f32 = 94.0;
+pub const SLOW_CPU_TOP_DIP: f32 = 212.0;
+pub const SLOW_ROW_HEIGHT_DIP: f32 = 32.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillTab {
     Recent,
     TidyUp,
+    SlowPc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +63,15 @@ pub enum TidyAction {
     MoveToReview,
     Undo,
     Rescan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlowPcHit {
+    CloseMemoryRow(usize),
+    CloseCpuRow(usize),
+    ConfirmClose,
+    CancelClose,
+    Refresh,
 }
 
 const TOP_MARGIN_DIP: f32 = 10.0;
@@ -98,6 +113,7 @@ pub fn compute_pill_geometry_for_tab(
                 let h = EXPANDED_HEADER_DIP + body_h + EXPANDED_TIDY_FOOTER_DIP;
                 (EXPANDED_WIDTH_DIP, h, EXPANDED_RADIUS_DIP)
             }
+            PillTab::SlowPc => (EXPANDED_WIDTH_DIP, SLOW_PC_HEIGHT_DIP, EXPANDED_RADIUS_DIP),
         }
     } else {
         (
@@ -141,18 +157,61 @@ pub fn compute_pill_geometry(monitor: Rect, dpi: u32, expanded: bool) -> PillGeo
     compute_pill_geometry_for_items(monitor, dpi, expanded, 0)
 }
 
-/// Hit-tests the expanded header tab buttons (`Recent` vs `Tidy-up`).
+/// Hit-tests the expanded header tab buttons (`Recent`, `Tidy-up`, `Slow PC`).
 pub fn hit_test_tab_bar(x_dip: f32, y_dip: f32) -> Option<PillTab> {
     if !(6.0..=32.0).contains(&y_dip) {
         return None;
     }
-    if (30.0..=108.0).contains(&x_dip) {
+    if (30.0..=104.0).contains(&x_dip) {
         Some(PillTab::Recent)
-    } else if (114.0..=198.0).contains(&x_dip) {
+    } else if (110.0..=192.0).contains(&x_dip) {
         Some(PillTab::TidyUp)
+    } else if (198.0..=282.0).contains(&x_dip) {
+        Some(PillTab::SlowPc)
     } else {
         None
     }
+}
+
+/// Hit-tests Close buttons and confirmation/refresh controls on the Slow PC tab.
+pub fn hit_test_slow_pc(
+    x_dip: f32,
+    y_dip: f32,
+    mem_count: usize,
+    cpu_count: usize,
+    has_pending_close: bool,
+) -> Option<SlowPcHit> {
+    if (288.0..=348.0).contains(&x_dip) {
+        if y_dip >= SLOW_MEM_TOP_DIP {
+            let idx = ((y_dip - SLOW_MEM_TOP_DIP) / SLOW_ROW_HEIGHT_DIP).floor() as usize;
+            if idx < mem_count.min(3) && y_dip < SLOW_MEM_TOP_DIP + 3.0 * SLOW_ROW_HEIGHT_DIP {
+                return Some(SlowPcHit::CloseMemoryRow(idx));
+            }
+        }
+        if y_dip >= SLOW_CPU_TOP_DIP {
+            let idx = ((y_dip - SLOW_CPU_TOP_DIP) / SLOW_ROW_HEIGHT_DIP).floor() as usize;
+            if idx < cpu_count.min(3) && y_dip < SLOW_CPU_TOP_DIP + 3.0 * SLOW_ROW_HEIGHT_DIP {
+                return Some(SlowPcHit::CloseCpuRow(idx));
+            }
+        }
+    }
+
+    let footer_top = SLOW_PC_HEIGHT_DIP - 40.0;
+    let footer_bottom = SLOW_PC_HEIGHT_DIP - 10.0;
+    if (footer_top..=footer_bottom).contains(&y_dip) {
+        if has_pending_close {
+            if (200.0..=274.0).contains(&x_dip) {
+                return Some(SlowPcHit::ConfirmClose);
+            }
+            if (280.0..=348.0).contains(&x_dip) {
+                return Some(SlowPcHit::CancelClose);
+            }
+        } else if (12.0..=104.0).contains(&x_dip) {
+            return Some(SlowPcHit::Refresh);
+        }
+    }
+
+    None
 }
 
 /// Hit-tests the Tidy-up footer action buttons.
@@ -261,7 +320,21 @@ mod tests {
     fn hit_test_tab_bar_and_tidy_actions() {
         assert_eq!(hit_test_tab_bar(50.0, 18.0), Some(PillTab::Recent));
         assert_eq!(hit_test_tab_bar(150.0, 18.0), Some(PillTab::TidyUp));
-        assert_eq!(hit_test_tab_bar(250.0, 18.0), None);
+        assert_eq!(hit_test_tab_bar(240.0, 18.0), Some(PillTab::SlowPc));
+        assert_eq!(hit_test_tab_bar(310.0, 18.0), None);
+
+        assert_eq!(
+            hit_test_slow_pc(310.0, SLOW_MEM_TOP_DIP + 10.0, 3, 3, false),
+            Some(SlowPcHit::CloseMemoryRow(0))
+        );
+        assert_eq!(
+            hit_test_slow_pc(310.0, SLOW_CPU_TOP_DIP + 40.0, 3, 3, false),
+            Some(SlowPcHit::CloseCpuRow(1))
+        );
+        assert_eq!(
+            hit_test_slow_pc(230.0, SLOW_PC_HEIGHT_DIP - 20.0, 3, 3, true),
+            Some(SlowPcHit::ConfirmClose)
+        );
 
         let h = 200.0;
         assert_eq!(hit_test_tidy_action(80.0, 175.0, h), Some(TidyAction::MoveToReview));

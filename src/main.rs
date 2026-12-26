@@ -3,6 +3,7 @@
 mod pill_logic;
 mod recent_files;
 mod shell_ops;
+mod slow_pc;
 mod tidy_up;
 mod window;
 
