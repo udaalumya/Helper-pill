@@ -246,16 +246,16 @@ pub fn resolve_palette_glass(
     } else {
         PillPalette {
             bg: Rgba {
-                r: 0.08,
-                g: 0.10,
-                b: 0.14,
-                a: if glass_enabled { 0.74 } else { 0.98 },
+                r: 0.05,
+                g: 0.07,
+                b: 0.10,
+                a: if glass_enabled { 0.58 } else { 0.98 },
             },
             bg_hover: Rgba {
-                r: 0.09,
-                g: 0.11,
-                b: 0.16,
-                a: if glass_enabled { 0.78 } else { 0.99 },
+                r: 0.06,
+                g: 0.08,
+                b: 0.11,
+                a: if glass_enabled { 0.60 } else { 0.99 },
             },
             border: Rgba {
                 r: 1.0,
@@ -267,18 +267,18 @@ pub fn resolve_palette_glass(
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.08,
+                a: if glass_enabled { 0.12 } else { 0.08 },
             },
             text_primary: Rgba {
-                r: 0.96,
-                g: 0.97,
-                b: 0.99,
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
                 a: 1.0,
             },
             text_secondary: Rgba {
-                r: 0.68,
-                g: 0.72,
-                b: 0.78,
+                r: 0.86,
+                g: 0.89,
+                b: 0.94,
                 a: 1.0,
             },
             tab_active_bg: Rgba {
@@ -303,7 +303,7 @@ pub fn resolve_palette_glass(
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.12,
+                a: if glass_enabled { 0.16 } else { 0.12 },
             },
             btn_disabled_bg: Rgba {
                 r: 1.0,
