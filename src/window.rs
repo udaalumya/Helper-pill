@@ -63,12 +63,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
     CREATESTRUCTW, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
-    IDI_APPLICATION, MA_NOACTIVATE, MF_STRING, MSG, SM_CXDRAG, SM_CYDRAG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDI_APPLICATION, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSG, SM_CXDRAG, SM_CYDRAG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::eject_check::{EjectCheckResult, RemovableDrive};
@@ -83,6 +84,7 @@ use crate::pill_logic::{
 use crate::recent_files::{
     format_relative_age, format_size, scan_recent_files, FolderSource, RecentFile,
 };
+use crate::settings::{load_settings, save_settings, HoverDelay, OpenMode, Settings};
 use crate::shell_ops::{
     check_and_try_eject, close_app_gracefully, discover_known_folders, drag_drop_file,
     list_removable_drives, open_file, start_folder_watcher,
@@ -100,8 +102,16 @@ const WM_APP_SLOW_PC_READY: u32 = WM_APP + 4;
 const WM_APP_EJECT_READY: u32 = WM_APP + 5;
 const FULLSCREEN_TIMER_ID: usize = 1;
 const FILES_DEBOUNCE_TIMER_ID: usize = 2;
+const OPEN_DELAY_TIMER_ID: usize = 3;
+const CLOSE_DELAY_TIMER_ID: usize = 4;
 const TRAY_ICON_ID: u32 = 1;
 const IDM_QUIT: u32 = 1001;
+const IDM_OPEN_HOVER: u32 = 1010;
+const IDM_OPEN_CLICK: u32 = 1011;
+const IDM_DELAY_FAST: u32 = 1020;
+const IDM_DELAY_NORMAL: u32 = 1021;
+const IDM_DELAY_RELAXED: u32 = 1022;
+const IDM_HIDE_FULLSCREEN: u32 = 1030;
 
 struct PendingClose {
     app_name: String,
@@ -111,7 +121,10 @@ struct PendingClose {
 struct PillApp {
     hwnd: HWND,
     dpi: u32,
+    settings: Settings,
     hovered: bool,
+    open_timer_active: bool,
+    close_timer_active: bool,
     active_tab: PillTab,
     hovered_row: Option<usize>,
     drag_candidate: Option<(usize, i32, i32)>,
@@ -305,10 +318,15 @@ impl PillApp {
         let recent_files = scan_recent_files(&known_folders, MAX_RECENT_FILES);
         let watcher = start_folder_watcher(&known_folders, hwnd, WM_APP_FILES_CHANGED);
 
+        let settings = load_settings();
+
         Ok(Self {
             hwnd,
             dpi: initial_dpi,
+            settings,
             hovered: false,
+            open_timer_active: false,
+            close_timer_active: false,
             active_tab: PillTab::Recent,
             hovered_row: None,
             drag_candidate: None,
@@ -1524,7 +1542,65 @@ impl PillApp {
         }
     }}
 
+    unsafe fn open_pill(&mut self) { unsafe {
+        if self.open_timer_active {
+            let _ = KillTimer(Some(self.hwnd), OPEN_DELAY_TIMER_ID);
+            self.open_timer_active = false;
+        }
+        if self.close_timer_active {
+            let _ = KillTimer(Some(self.hwnd), CLOSE_DELAY_TIMER_ID);
+            self.close_timer_active = false;
+        }
+        if !self.hovered {
+            self.hovered = true;
+            match self.active_tab {
+                PillTab::Recent => self.refresh_recent_files(),
+                PillTab::TidyUp if !self.tidy_scanned => self.refresh_tidy_up(),
+                PillTab::SlowPc if self.slow_report.is_none() => self.start_slow_pc_scan(),
+                PillTab::Eject => {
+                    self.eject_drives = list_removable_drives();
+                }
+                _ => {}
+            }
+            let _ = self.update_layout_and_redraw();
+        }
+    }}
+
+    unsafe fn close_pill(&mut self) { unsafe {
+        if self.open_timer_active {
+            let _ = KillTimer(Some(self.hwnd), OPEN_DELAY_TIMER_ID);
+            self.open_timer_active = false;
+        }
+        if self.close_timer_active {
+            let _ = KillTimer(Some(self.hwnd), CLOSE_DELAY_TIMER_ID);
+            self.close_timer_active = false;
+        }
+        if self.hovered {
+            self.hovered = false;
+            self.hovered_row = None;
+            self.drag_candidate = None;
+            let _ = self.update_layout_and_redraw();
+        }
+    }}
+
     unsafe fn check_fullscreen(&mut self) { unsafe {
+        if !self.settings.hide_in_fullscreen {
+            if self.hidden_for_fullscreen {
+                self.hidden_for_fullscreen = false;
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            return;
+        }
+
         let quns_fullscreen = match SHQueryUserNotificationState() {
             Ok(state) => {
                 state == QUNS_BUSY
@@ -1763,6 +1839,12 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
 
         WM_LBUTTONDOWN => {
+            if !app.hovered {
+                if app.settings.open_mode == OpenMode::Click {
+                    app.open_pill();
+                }
+                return LRESULT(0);
+            }
             if app.hovered {
                 let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -2064,10 +2146,20 @@ unsafe extern "system" fn wnd_proc(
                 let _ = TrackMouseEvent(&mut tme);
                 app.tracking_leave = true;
             }
+            if app.close_timer_active {
+                let _ = KillTimer(Some(hwnd), CLOSE_DELAY_TIMER_ID);
+                app.close_timer_active = false;
+            }
             if !app.hovered {
-                app.hovered = true;
-                app.refresh_recent_files();
-                let _ = app.update_layout_and_redraw();
+                if app.settings.open_mode == OpenMode::Hover && !app.open_timer_active {
+                    SetTimer(
+                        Some(hwnd),
+                        OPEN_DELAY_TIMER_ID,
+                        app.settings.delay.open_ms(),
+                        None,
+                    );
+                    app.open_timer_active = true;
+                }
             } else {
                 let y_dip = y_px as f32 * 96.0 / app.dpi.max(96) as f32;
                 let new_row = match app.active_tab {
@@ -2086,10 +2178,18 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSELEAVE => {
             app.tracking_leave = false;
             app.drag_candidate = None;
-            if app.hovered {
-                app.hovered = false;
-                app.hovered_row = None;
-                let _ = app.update_layout_and_redraw();
+            if app.open_timer_active {
+                let _ = KillTimer(Some(hwnd), OPEN_DELAY_TIMER_ID);
+                app.open_timer_active = false;
+            }
+            if app.hovered && !app.close_timer_active {
+                SetTimer(
+                    Some(hwnd),
+                    CLOSE_DELAY_TIMER_ID,
+                    app.settings.delay.close_ms(),
+                    None,
+                );
+                app.close_timer_active = true;
             }
             LRESULT(0)
         }
@@ -2109,6 +2209,32 @@ unsafe extern "system" fn wnd_proc(
             } else if wparam.0 == FILES_DEBOUNCE_TIMER_ID {
                 let _ = KillTimer(Some(hwnd), FILES_DEBOUNCE_TIMER_ID);
                 app.refresh_recent_files();
+            } else if wparam.0 == OPEN_DELAY_TIMER_ID {
+                let _ = KillTimer(Some(hwnd), OPEN_DELAY_TIMER_ID);
+                app.open_timer_active = false;
+                if !app.hovered && app.settings.open_mode == OpenMode::Hover {
+                    let mut pt = POINT::default();
+                    let mut rect = RECT::default();
+                    if GetCursorPos(&mut pt).is_ok()
+                        && GetWindowRect(hwnd, &mut rect).is_ok()
+                        && PtInRect(&rect, pt).as_bool()
+                    {
+                        app.open_pill();
+                    }
+                }
+            } else if wparam.0 == CLOSE_DELAY_TIMER_ID {
+                let _ = KillTimer(Some(hwnd), CLOSE_DELAY_TIMER_ID);
+                app.close_timer_active = false;
+                if app.hovered {
+                    let mut pt = POINT::default();
+                    let mut rect = RECT::default();
+                    let inside = GetCursorPos(&mut pt).is_ok()
+                        && GetWindowRect(hwnd, &mut rect).is_ok()
+                        && PtInRect(&rect, pt).as_bool();
+                    if !inside {
+                        app.close_pill();
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -2155,7 +2281,7 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_CONTEXTMENU || event == WM_LBUTTONUP {
-                show_tray_menu(hwnd);
+                show_tray_menu(hwnd, app);
             }
             LRESULT(0)
         }
@@ -2287,10 +2413,92 @@ unsafe fn remove_tray_icon(hwnd: HWND) { unsafe {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }}
 
-unsafe fn show_tray_menu(hwnd: HWND) { unsafe {
+unsafe fn show_tray_menu(hwnd: HWND, app: &mut PillApp) { unsafe {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
+    let Ok(behaviour_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(menu);
+        return;
+    };
+    let Ok(open_on_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(behaviour_menu);
+        let _ = DestroyMenu(menu);
+        return;
+    };
+    let Ok(delay_menu) = CreatePopupMenu() else {
+        let _ = DestroyMenu(open_on_menu);
+        let _ = DestroyMenu(behaviour_menu);
+        let _ = DestroyMenu(menu);
+        return;
+    };
+
+    let check_flag = |checked: bool| {
+        if checked {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        }
+    };
+
+    let _ = AppendMenuW(
+        open_on_menu,
+        check_flag(app.settings.open_mode == OpenMode::Hover),
+        IDM_OPEN_HOVER as usize,
+        w!("Hover"),
+    );
+    let _ = AppendMenuW(
+        open_on_menu,
+        check_flag(app.settings.open_mode == OpenMode::Click),
+        IDM_OPEN_CLICK as usize,
+        w!("Click"),
+    );
+
+    let _ = AppendMenuW(
+        delay_menu,
+        check_flag(app.settings.delay == HoverDelay::Fast),
+        IDM_DELAY_FAST as usize,
+        w!("Fast (80 / 180 ms)"),
+    );
+    let _ = AppendMenuW(
+        delay_menu,
+        check_flag(app.settings.delay == HoverDelay::Normal),
+        IDM_DELAY_NORMAL as usize,
+        w!("Normal (220 / 400 ms)"),
+    );
+    let _ = AppendMenuW(
+        delay_menu,
+        check_flag(app.settings.delay == HoverDelay::Relaxed),
+        IDM_DELAY_RELAXED as usize,
+        w!("Relaxed (450 / 750 ms)"),
+    );
+
+    let _ = AppendMenuW(
+        behaviour_menu,
+        MF_POPUP,
+        open_on_menu.0 as usize,
+        w!("Open on"),
+    );
+    let _ = AppendMenuW(
+        behaviour_menu,
+        MF_POPUP,
+        delay_menu.0 as usize,
+        w!("Delay"),
+    );
+    let _ = AppendMenuW(
+        behaviour_menu,
+        check_flag(app.settings.hide_in_fullscreen),
+        IDM_HIDE_FULLSCREEN as usize,
+        w!("Hide in fullscreen"),
+    );
+
+    let _ = AppendMenuW(
+        menu,
+        MF_POPUP,
+        behaviour_menu.0 as usize,
+        w!("Behaviour"),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT as usize, w!("Quit Helper Pill"));
 
     let mut pt = POINT::default();
@@ -2308,7 +2516,39 @@ unsafe fn show_tray_menu(hwnd: HWND) { unsafe {
     );
     let _ = DestroyMenu(menu);
 
-    if cmd.0 as u32 == IDM_QUIT {
-        let _ = DestroyWindow(hwnd);
+    match cmd.0 as u32 {
+        IDM_QUIT => {
+            let _ = DestroyWindow(hwnd);
+        }
+        IDM_OPEN_HOVER => {
+            app.settings.open_mode = OpenMode::Hover;
+            save_settings(&app.settings);
+        }
+        IDM_OPEN_CLICK => {
+            app.settings.open_mode = OpenMode::Click;
+            if app.open_timer_active {
+                let _ = KillTimer(Some(hwnd), OPEN_DELAY_TIMER_ID);
+                app.open_timer_active = false;
+            }
+            save_settings(&app.settings);
+        }
+        IDM_DELAY_FAST => {
+            app.settings.delay = HoverDelay::Fast;
+            save_settings(&app.settings);
+        }
+        IDM_DELAY_NORMAL => {
+            app.settings.delay = HoverDelay::Normal;
+            save_settings(&app.settings);
+        }
+        IDM_DELAY_RELAXED => {
+            app.settings.delay = HoverDelay::Relaxed;
+            save_settings(&app.settings);
+        }
+        IDM_HIDE_FULLSCREEN => {
+            app.settings.hide_in_fullscreen = !app.settings.hide_in_fullscreen;
+            save_settings(&app.settings);
+            app.check_fullscreen();
+        }
+        _ => {}
     }
 }}
