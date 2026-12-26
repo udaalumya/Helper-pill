@@ -1,18 +1,41 @@
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use windows::core::{implement, w, BOOL, GUID, HRESULT, PCWSTR};
+use windows::core::{implement, w, BOOL, GUID, HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW, CM_Get_Parent,
+    CM_Locate_DevNodeW, CM_Request_Device_EjectW, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+    CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS, PNP_VETO_TYPE,
+};
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM, S_OK, WPARAM,
+    CloseHandle, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
+    ERROR_MORE_DATA, HWND, LPARAM, MAX_PATH, S_OK, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
+use windows::Win32::System::EventLog::{
+    EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection, EvtRender,
+    EvtRenderEventXml, EVT_HANDLE,
+};
+use windows::Win32::System::Ioctl::{
+    GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
+};
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
     DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
+use windows::Win32::System::RestartManager::{
+    RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
+    RM_PROCESS_INFO,
+};
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Screenshots, ILCreateFromPathW, ILFree,
     IShellFolder, SHBindToParent, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT,
@@ -22,6 +45,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, WM_CLOSE,
 };
 
+use crate::eject_check::{
+    build_eject_summary, make_blocker, parse_kernel_pnp_225_xml, EjectBlocker, EjectCheckResult,
+    RemovableDrive,
+};
 use crate::recent_files::FolderSource;
 
 /// Discovers Downloads, Desktop, and Screenshots via the Windows Known Folders API.
@@ -206,4 +233,320 @@ pub fn close_app_gracefully(pids: &[u32]) -> usize {
         );
     }
     target.posted
+}
+
+const DRIVE_REMOVABLE: u32 = 2;
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Lists currently attached removable (USB) drives.
+pub fn list_removable_drives() -> Vec<RemovableDrive> {
+    unsafe {
+        let mut buf = vec![0u16; 256];
+        let len = GetLogicalDriveStringsW(Some(&mut buf));
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut drives = Vec::new();
+        let mut start = 0;
+        for i in 0..(len as usize) {
+            if buf[i] == 0 {
+                if i > start {
+                    let s = String::from_utf16_lossy(&buf[start..i]);
+                    let w = to_wide_null(&s);
+                    if GetDriveTypeW(PCWSTR(w.as_ptr())) == DRIVE_REMOVABLE {
+                        if let Some(ch) = s.chars().next() {
+                            drives.push(RemovableDrive {
+                                letter: ch,
+                                label: format!("USB Drive ({ch}:)"),
+                            });
+                        }
+                    }
+                }
+                start = i + 1;
+            }
+        }
+        drives
+    }
+}
+
+/// Checks for files locked on `drive_letter:` via Restart Manager, optionally attempts
+/// a safe `CM_Request_Device_EjectW`, and checks Kernel-PnP Event 225 if vetoed.
+pub fn check_and_try_eject(drive_letter: char, try_eject: bool) -> EjectCheckResult {
+    let mut blockers = find_open_file_blockers(drive_letter);
+    let mut ejected = false;
+
+    if try_eject {
+        ejected = request_cm_eject(drive_letter);
+        if !ejected {
+            for b in query_recent_kernel_pnp_blockers() {
+                if !blockers
+                    .iter()
+                    .any(|existing| existing.pid == b.pid && existing.app_name == b.app_name)
+                {
+                    blockers.push(b);
+                }
+            }
+        }
+    }
+
+    let message = build_eject_summary(drive_letter, ejected, &blockers);
+    EjectCheckResult {
+        drive_letter,
+        ejected,
+        message,
+        blockers,
+    }
+}
+
+fn find_open_file_blockers(drive_letter: char) -> Vec<EjectBlocker> {
+    let root = PathBuf::from(format!("{drive_letter}:\\"));
+    let mut paths = Vec::new();
+    collect_shallow_files(&root, 0, 2, 150, &mut paths);
+    if paths.is_empty() {
+        return Vec::new();
+    }
+
+    unsafe {
+        let mut session = 0u32;
+        let mut key_buf = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
+        if RmStartSession(&mut session, None, PWSTR(key_buf.as_mut_ptr())).0 != 0 {
+            return Vec::new();
+        }
+
+        let wide_paths: Vec<Vec<u16>> = paths
+            .iter()
+            .map(|p| to_wide_null(&p.to_string_lossy()))
+            .collect();
+        let pcwstrs: Vec<PCWSTR> = wide_paths.iter().map(|w| PCWSTR(w.as_ptr())).collect();
+        if RmRegisterResources(session, Some(&pcwstrs), None, None).0 != 0 {
+            let _ = RmEndSession(session);
+            return Vec::new();
+        }
+
+        let mut needed = 0u32;
+        let mut count = 0u32;
+        let mut reasons = 0u32;
+        let mut result = Vec::new();
+        let err = RmGetList(session, &mut needed, &mut count, None, &mut reasons);
+        if err == ERROR_MORE_DATA && needed > 0 {
+            let mut infos = vec![RM_PROCESS_INFO::default(); needed as usize];
+            count = needed;
+            if RmGetList(
+                session,
+                &mut needed,
+                &mut count,
+                Some(infos.as_mut_ptr()),
+                &mut reasons,
+            )
+            .0 == 0
+            {
+                for info in &infos[..count as usize] {
+                    let app = String::from_utf16_lossy(
+                        &info.strAppName[..info
+                            .strAppName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(info.strAppName.len())],
+                    );
+                    let pid = info.Process.dwProcessId;
+                    if !result.iter().any(|b: &EjectBlocker| b.pid == Some(pid)) {
+                        result.push(make_blocker(&app, Some(pid), "Open file on drive"));
+                    }
+                }
+            }
+        }
+        let _ = RmEndSession(session);
+        result
+    }
+}
+
+fn collect_shallow_files(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    limit: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if out.len() >= limit || depth > max_depth {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            out.push(path);
+        } else if path.is_dir() && depth < max_depth {
+            collect_shallow_files(&path, depth + 1, max_depth, limit, out);
+        }
+    }
+}
+
+fn get_device_number(device_path: &str) -> Option<u32> {
+    unsafe {
+        let wide = to_wide_null(device_path);
+        let handle = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()?;
+        let mut sdn = STORAGE_DEVICE_NUMBER::default();
+        let mut bytes_returned = 0u32;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            None,
+            0,
+            Some(&mut sdn as *mut _ as *mut c_void),
+            size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+            Some(&mut bytes_returned),
+            None,
+        );
+        let _ = CloseHandle(handle);
+        ok.ok().map(|()| sdn.DeviceNumber)
+    }
+}
+
+fn request_cm_eject(drive_letter: char) -> bool {
+    let Some(target_num) = get_device_number(&format!(r"\\.\{drive_letter}:")) else {
+        return false;
+    };
+    unsafe {
+        let mut list_len = 0u32;
+        if CM_Get_Device_Interface_List_SizeW(
+            &mut list_len,
+            &GUID_DEVINTERFACE_DISK,
+            None,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        ) != CR_SUCCESS
+            || list_len == 0
+        {
+            return false;
+        }
+        let mut buf = vec![0u16; list_len as usize];
+        if CM_Get_Device_Interface_ListW(
+            &GUID_DEVINTERFACE_DISK,
+            None,
+            &mut buf,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+        ) != CR_SUCCESS
+        {
+            return false;
+        }
+        let mut start = 0;
+        for i in 0..buf.len() {
+            if buf[i] == 0 {
+                if i == start {
+                    break;
+                }
+                let iface = String::from_utf16_lossy(&buf[start..i]);
+                if get_device_number(&iface) == Some(target_num) {
+                    if let Some(stripped) = iface.strip_prefix(r"\\?\") {
+                        if let Some(last_hash) = stripped.rfind('#') {
+                            let instance_id = stripped[..last_hash].replace('#', "\\");
+                            let w_id = to_wide_null(&instance_id);
+                            let mut disk_devinst = 0u32;
+                            if CM_Locate_DevNodeW(
+                                &mut disk_devinst,
+                                PCWSTR(w_id.as_ptr()),
+                                CM_LOCATE_DEVNODE_NORMAL,
+                            ) == CR_SUCCESS
+                            {
+                                let mut parent_devinst = 0u32;
+                                let eject_node =
+                                    if CM_Get_Parent(&mut parent_devinst, disk_devinst, 0)
+                                        == CR_SUCCESS
+                                    {
+                                        parent_devinst
+                                    } else {
+                                        disk_devinst
+                                    };
+                                let mut veto_type = PNP_VETO_TYPE::default();
+                                let mut veto_name = [0u16; MAX_PATH as usize];
+                                let cr = CM_Request_Device_EjectW(
+                                    eject_node,
+                                    Some(&mut veto_type),
+                                    Some(&mut veto_name),
+                                    0,
+                                );
+                                return cr == CR_SUCCESS;
+                            }
+                        }
+                    }
+                    break;
+                }
+                start = i + 1;
+            }
+        }
+        false
+    }
+}
+
+fn query_recent_kernel_pnp_blockers() -> Vec<EjectBlocker> {
+    unsafe {
+        let query = w!("*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and EventID=225]]");
+        let flags = EvtQueryChannelPath.0 | EvtQueryReverseDirection.0;
+        let Ok(handle) = EvtQuery(None, w!("System"), query, flags) else {
+            return Vec::new();
+        };
+
+        let mut events = [0isize; 3];
+        let mut returned = 0u32;
+        let mut blockers = Vec::new();
+        if EvtNext(handle, &mut events, 1000, 0, &mut returned).is_ok() {
+            for &raw_evt in &events[..returned as usize] {
+                let evt = EVT_HANDLE(raw_evt);
+                let mut used = 0u32;
+                let mut prop_count = 0u32;
+                let _ = EvtRender(
+                    None,
+                    evt,
+                    EvtRenderEventXml.0,
+                    0,
+                    None,
+                    &mut used,
+                    &mut prop_count,
+                );
+                if used > 0 {
+                    let mut buf = vec![0u16; (used as usize / 2) + 2];
+                    if EvtRender(
+                        None,
+                        evt,
+                        EvtRenderEventXml.0,
+                        used,
+                        Some(buf.as_mut_ptr() as *mut c_void),
+                        &mut used,
+                        &mut prop_count,
+                    )
+                    .is_ok()
+                    {
+                        let xml = String::from_utf16_lossy(
+                            &buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())],
+                        );
+                        if let Some((pid, name)) = parse_kernel_pnp_225_xml(&xml) {
+                            blockers.push(make_blocker(&name, pid, "Eject veto log"));
+                        }
+                    }
+                }
+                let _ = EvtClose(evt);
+            }
+        }
+        let _ = EvtClose(handle);
+        blockers
+    }
 }

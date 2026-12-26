@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod eject_check;
 mod pill_logic;
 mod recent_files;
 mod shell_ops;

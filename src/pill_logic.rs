@@ -51,11 +51,16 @@ pub const SLOW_MEM_TOP_DIP: f32 = 94.0;
 pub const SLOW_CPU_TOP_DIP: f32 = 212.0;
 pub const SLOW_ROW_HEIGHT_DIP: f32 = 32.0;
 
+pub const EJECT_HEIGHT_DIP: f32 = 268.0;
+pub const EJECT_LIST_TOP_DIP: f32 = 104.0;
+pub const EJECT_ROW_HEIGHT_DIP: f32 = 32.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillTab {
     Recent,
     TidyUp,
     SlowPc,
+    Eject,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +77,16 @@ pub enum SlowPcHit {
     ConfirmClose,
     CancelClose,
     Refresh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EjectHit {
+    Check,
+    TryEject,
+    CloseBlocker(usize),
+    ConfirmClose,
+    CancelClose,
+    RefreshDrives,
 }
 
 const TOP_MARGIN_DIP: f32 = 10.0;
@@ -114,6 +129,7 @@ pub fn compute_pill_geometry_for_tab(
                 (EXPANDED_WIDTH_DIP, h, EXPANDED_RADIUS_DIP)
             }
             PillTab::SlowPc => (EXPANDED_WIDTH_DIP, SLOW_PC_HEIGHT_DIP, EXPANDED_RADIUS_DIP),
+            PillTab::Eject => (EXPANDED_WIDTH_DIP, EJECT_HEIGHT_DIP, EXPANDED_RADIUS_DIP),
         }
     } else {
         (
@@ -157,20 +173,64 @@ pub fn compute_pill_geometry(monitor: Rect, dpi: u32, expanded: bool) -> PillGeo
     compute_pill_geometry_for_items(monitor, dpi, expanded, 0)
 }
 
-/// Hit-tests the expanded header tab buttons (`Recent`, `Tidy-up`, `Slow PC`).
+/// Hit-tests the expanded header tab buttons (`Recent`, `Tidy-up`, `Slow PC`, `Eject`).
 pub fn hit_test_tab_bar(x_dip: f32, y_dip: f32) -> Option<PillTab> {
     if !(6.0..=32.0).contains(&y_dip) {
         return None;
     }
-    if (30.0..=104.0).contains(&x_dip) {
+    if (30.0..=96.0).contains(&x_dip) {
         Some(PillTab::Recent)
-    } else if (110.0..=192.0).contains(&x_dip) {
+    } else if (100.0..=172.0).contains(&x_dip) {
         Some(PillTab::TidyUp)
-    } else if (198.0..=282.0).contains(&x_dip) {
+    } else if (176.0..=250.0).contains(&x_dip) {
         Some(PillTab::SlowPc)
+    } else if (254.0..=322.0).contains(&x_dip) {
+        Some(PillTab::Eject)
     } else {
         None
     }
+}
+
+/// Hit-tests controls and Close buttons on the Eject tab.
+pub fn hit_test_eject(
+    x_dip: f32,
+    y_dip: f32,
+    blocker_count: usize,
+    has_drive: bool,
+    has_pending_close: bool,
+) -> Option<EjectHit> {
+    if has_drive && (42.0..=70.0).contains(&y_dip) {
+        if (180.0..=256.0).contains(&x_dip) {
+            return Some(EjectHit::Check);
+        }
+        if (262.0..=348.0).contains(&x_dip) {
+            return Some(EjectHit::TryEject);
+        }
+    }
+
+    if (288.0..=348.0).contains(&x_dip) && y_dip >= EJECT_LIST_TOP_DIP {
+        let idx = ((y_dip - EJECT_LIST_TOP_DIP) / EJECT_ROW_HEIGHT_DIP).floor() as usize;
+        if idx < blocker_count.min(4) && y_dip < EJECT_LIST_TOP_DIP + 4.0 * EJECT_ROW_HEIGHT_DIP {
+            return Some(EjectHit::CloseBlocker(idx));
+        }
+    }
+
+    let footer_top = EJECT_HEIGHT_DIP - 40.0;
+    let footer_bottom = EJECT_HEIGHT_DIP - 10.0;
+    if (footer_top..=footer_bottom).contains(&y_dip) {
+        if has_pending_close {
+            if (200.0..=274.0).contains(&x_dip) {
+                return Some(EjectHit::ConfirmClose);
+            }
+            if (280.0..=348.0).contains(&x_dip) {
+                return Some(EjectHit::CancelClose);
+            }
+        } else if (12.0..=118.0).contains(&x_dip) {
+            return Some(EjectHit::RefreshDrives);
+        }
+    }
+
+    None
 }
 
 /// Hit-tests Close buttons and confirmation/refresh controls on the Slow PC tab.
@@ -319,9 +379,23 @@ mod tests {
     #[test]
     fn hit_test_tab_bar_and_tidy_actions() {
         assert_eq!(hit_test_tab_bar(50.0, 18.0), Some(PillTab::Recent));
-        assert_eq!(hit_test_tab_bar(150.0, 18.0), Some(PillTab::TidyUp));
-        assert_eq!(hit_test_tab_bar(240.0, 18.0), Some(PillTab::SlowPc));
-        assert_eq!(hit_test_tab_bar(310.0, 18.0), None);
+        assert_eq!(hit_test_tab_bar(130.0, 18.0), Some(PillTab::TidyUp));
+        assert_eq!(hit_test_tab_bar(210.0, 18.0), Some(PillTab::SlowPc));
+        assert_eq!(hit_test_tab_bar(290.0, 18.0), Some(PillTab::Eject));
+        assert_eq!(hit_test_tab_bar(340.0, 18.0), None);
+
+        assert_eq!(
+            hit_test_eject(210.0, 55.0, 0, true, false),
+            Some(EjectHit::Check)
+        );
+        assert_eq!(
+            hit_test_eject(300.0, 55.0, 0, true, false),
+            Some(EjectHit::TryEject)
+        );
+        assert_eq!(
+            hit_test_eject(310.0, EJECT_LIST_TOP_DIP + 10.0, 2, true, false),
+            Some(EjectHit::CloseBlocker(0))
+        );
 
         assert_eq!(
             hit_test_slow_pc(310.0, SLOW_MEM_TOP_DIP + 10.0, 3, 3, false),

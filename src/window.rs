@@ -71,18 +71,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::eject_check::{EjectCheckResult, RemovableDrive};
 use crate::pill_logic::{
-    compute_pill_geometry_for_tab, hit_test_recent_file_row, hit_test_slow_pc, hit_test_tab_bar,
-    hit_test_tidy_action, hit_test_tidy_row, is_rect_covering_monitor, is_shell_desktop_class,
-    should_hide_for_fullscreen, PillGeometry, PillTab, Rect, SlowPcHit, TidyAction,
-    MAX_RECENT_FILES, MAX_TIDY_VISIBLE, RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP,
-    SLOW_CPU_TOP_DIP, SLOW_MEM_TOP_DIP, SLOW_ROW_HEIGHT_DIP,
+    compute_pill_geometry_for_tab, hit_test_eject, hit_test_recent_file_row, hit_test_slow_pc,
+    hit_test_tab_bar, hit_test_tidy_action, hit_test_tidy_row, is_rect_covering_monitor,
+    is_shell_desktop_class, should_hide_for_fullscreen, EjectHit, PillGeometry, PillTab, Rect,
+    SlowPcHit, TidyAction, EJECT_LIST_TOP_DIP, EJECT_ROW_HEIGHT_DIP, MAX_RECENT_FILES,
+    MAX_TIDY_VISIBLE, RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP, SLOW_CPU_TOP_DIP,
+    SLOW_MEM_TOP_DIP, SLOW_ROW_HEIGHT_DIP,
 };
 use crate::recent_files::{
     format_relative_age, format_size, scan_recent_files, FolderSource, RecentFile,
 };
 use crate::shell_ops::{
-    close_app_gracefully, discover_known_folders, drag_drop_file, open_file, start_folder_watcher,
+    check_and_try_eject, close_app_gracefully, discover_known_folders, drag_drop_file,
+    list_removable_drives, open_file, start_folder_watcher,
 };
 use crate::slow_pc::{sample_slow_pc, AppUsage, SlowPcReport};
 use crate::tidy_up::{
@@ -94,6 +97,7 @@ const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_FOREGROUND_CHANGED: u32 = WM_APP + 2;
 const WM_APP_FILES_CHANGED: u32 = WM_APP + 3;
 const WM_APP_SLOW_PC_READY: u32 = WM_APP + 4;
+const WM_APP_EJECT_READY: u32 = WM_APP + 5;
 const FULLSCREEN_TIMER_ID: usize = 1;
 const FILES_DEBOUNCE_TIMER_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 1;
@@ -123,6 +127,10 @@ struct PillApp {
     slow_report: Option<SlowPcReport>,
     slow_loading: bool,
     slow_rx: Option<Receiver<SlowPcReport>>,
+    eject_drives: Vec<RemovableDrive>,
+    eject_result: Option<EjectCheckResult>,
+    eject_loading: bool,
+    eject_rx: Option<Receiver<EjectCheckResult>>,
     pending_close: Option<PendingClose>,
     _watcher: Option<RecommendedWatcher>,
 
@@ -315,6 +323,10 @@ impl PillApp {
             slow_report: None,
             slow_loading: false,
             slow_rx: None,
+            eject_drives: Vec::new(),
+            eject_result: None,
+            eject_loading: false,
+            eject_rx: None,
             pending_close: None,
             _watcher: watcher,
             _dispatcher_queue: dispatcher_queue,
@@ -473,7 +485,7 @@ impl PillApp {
             let recent_rect = D2D_RECT_F {
                 left: 30.0,
                 top: 7.0,
-                right: 104.0,
+                right: 96.0,
                 bottom: 31.0,
             };
             if self.active_tab == PillTab::Recent {
@@ -501,9 +513,9 @@ impl PillApp {
             );
 
             let tidy_rect = D2D_RECT_F {
-                left: 110.0,
+                left: 100.0,
                 top: 7.0,
-                right: 192.0,
+                right: 172.0,
                 bottom: 31.0,
             };
             if self.active_tab == PillTab::TidyUp {
@@ -531,9 +543,9 @@ impl PillApp {
             );
 
             let slow_rect = D2D_RECT_F {
-                left: 198.0,
+                left: 176.0,
                 top: 7.0,
-                right: 282.0,
+                right: 250.0,
                 bottom: 31.0,
             };
             if self.active_tab == PillTab::SlowPc {
@@ -552,6 +564,36 @@ impl PillApp {
                 &self.center_format,
                 &slow_rect,
                 if self.active_tab == PillTab::SlowPc {
+                    &text_brush
+                } else {
+                    &sub_brush
+                },
+                Default::default(),
+                Default::default(),
+            );
+
+            let eject_rect = D2D_RECT_F {
+                left: 254.0,
+                top: 7.0,
+                right: 322.0,
+                bottom: 31.0,
+            };
+            if self.active_tab == PillTab::Eject {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: eject_rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    &tab_active_bg,
+                );
+            }
+            let eject_lbl: Vec<u16> = "Eject".encode_utf16().collect();
+            dc.DrawText(
+                &eject_lbl,
+                &self.center_format,
+                &eject_rect,
+                if self.active_tab == PillTab::Eject {
                     &text_brush
                 } else {
                     &sub_brush
@@ -1079,6 +1121,290 @@ impl PillApp {
                         );
                     }
                 }
+
+                PillTab::Eject => {
+                    let btn_bg = dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.11,
+                        },
+                        None,
+                    )?;
+                    let danger_bg = dc.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 0.86,
+                            g: 0.25,
+                            b: 0.25,
+                            a: 0.78,
+                        },
+                        None,
+                    )?;
+
+                    if let Some(drive) = self.eject_drives.first() {
+                        let drive_u16: Vec<u16> = drive.label.encode_utf16().collect();
+                        dc.DrawText(
+                            &drive_u16,
+                            &self.row_name_format,
+                            &D2D_RECT_F {
+                                left: 16.0,
+                                top: 42.0,
+                                right: 174.0,
+                                bottom: 70.0,
+                            },
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+
+                        let chk_rect = D2D_RECT_F {
+                            left: 180.0,
+                            top: 42.0,
+                            right: 256.0,
+                            bottom: 70.0,
+                        };
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: chk_rect,
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            },
+                            &btn_bg,
+                        );
+                        let chk_lbl: Vec<u16> = "Check".encode_utf16().collect();
+                        dc.DrawText(
+                            &chk_lbl,
+                            &self.center_format,
+                            &chk_rect,
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+
+                        let ej_rect = D2D_RECT_F {
+                            left: 262.0,
+                            top: 42.0,
+                            right: 348.0,
+                            bottom: 70.0,
+                        };
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: ej_rect,
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            },
+                            &btn_bg,
+                        );
+                        let ej_lbl: Vec<u16> = "Try Eject".encode_utf16().collect();
+                        dc.DrawText(
+                            &ej_lbl,
+                            &self.center_format,
+                            &ej_rect,
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    } else {
+                        let none_u16: Vec<u16> = "No removable USB drives detected."
+                            .encode_utf16()
+                            .collect();
+                        dc.DrawText(
+                            &none_u16,
+                            &self.subtitle_format,
+                            &D2D_RECT_F {
+                                left: 16.0,
+                                top: 44.0,
+                                right: w - 16.0,
+                                bottom: 72.0,
+                            },
+                            &sub_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    }
+
+                    let status_msg = if self.eject_loading {
+                        "Checking drive locks..."
+                    } else if let Some(res) = &self.eject_result {
+                        res.message.as_str()
+                    } else if self.eject_drives.is_empty() {
+                        "Plug in a USB drive and click Refresh Drives."
+                    } else {
+                        "Click Check to inspect open files, or Try Eject."
+                    };
+                    let status_u16: Vec<u16> = status_msg.encode_utf16().collect();
+                    dc.DrawText(
+                        &status_u16,
+                        &self.wrap_format,
+                        &D2D_RECT_F {
+                            left: 16.0,
+                            top: 76.0,
+                            right: w - 16.0,
+                            bottom: 102.0,
+                        },
+                        &sub_brush,
+                        Default::default(),
+                        Default::default(),
+                    );
+
+                    if let Some(res) = &self.eject_result {
+                        for (idx, b) in res.blockers.iter().take(4).enumerate() {
+                            let row_top = EJECT_LIST_TOP_DIP + (idx as f32 * EJECT_ROW_HEIGHT_DIP);
+                            let row_bottom = row_top + EJECT_ROW_HEIGHT_DIP;
+                            let lbl = match b.pid {
+                                Some(pid) => format!("{} (PID {})  •  {}", b.app_name, pid, b.detail),
+                                None => format!("{}  •  {}", b.app_name, b.detail),
+                            };
+                            let lbl_u16: Vec<u16> = lbl.encode_utf16().collect();
+                            dc.DrawText(
+                                &lbl_u16,
+                                &self.row_name_format,
+                                &D2D_RECT_F {
+                                    left: 16.0,
+                                    top: row_top,
+                                    right: w - 78.0,
+                                    bottom: row_bottom,
+                                },
+                                &text_brush,
+                                Default::default(),
+                                Default::default(),
+                            );
+
+                            let right_rect = D2D_RECT_F {
+                                left: 288.0,
+                                top: row_top + 4.0,
+                                right: 348.0,
+                                bottom: row_bottom - 4.0,
+                            };
+                            if b.is_system || b.pid.is_none() {
+                                let sys_lbl: Vec<u16> =
+                                    if b.is_system { "System" } else { "Info" }
+                                        .encode_utf16()
+                                        .collect();
+                                dc.DrawText(
+                                    &sys_lbl,
+                                    &self.subtitle_format,
+                                    &right_rect,
+                                    &sub_brush,
+                                    Default::default(),
+                                    Default::default(),
+                                );
+                            } else {
+                                dc.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: right_rect,
+                                        radiusX: 6.0,
+                                        radiusY: 6.0,
+                                    },
+                                    &btn_bg,
+                                );
+                                let close_lbl: Vec<u16> = "Close".encode_utf16().collect();
+                                dc.DrawText(
+                                    &close_lbl,
+                                    &self.center_format,
+                                    &right_rect,
+                                    &text_brush,
+                                    Default::default(),
+                                    Default::default(),
+                                );
+                            }
+                        }
+                    }
+
+                    let footer_top = h - 40.0;
+                    let footer_bottom = h - 10.0;
+                    if let Some(pc) = &self.pending_close {
+                        let ask: Vec<u16> = format!("Close {}?", pc.app_name)
+                            .encode_utf16()
+                            .collect();
+                        dc.DrawText(
+                            &ask,
+                            &self.row_name_format,
+                            &D2D_RECT_F {
+                                left: 16.0,
+                                top: footer_top,
+                                right: 194.0,
+                                bottom: footer_bottom,
+                            },
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+
+                        let confirm_rect = D2D_RECT_F {
+                            left: 200.0,
+                            top: footer_top,
+                            right: 274.0,
+                            bottom: footer_bottom,
+                        };
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: confirm_rect,
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            },
+                            &danger_bg,
+                        );
+                        let confirm_lbl: Vec<u16> = "Confirm".encode_utf16().collect();
+                        dc.DrawText(
+                            &confirm_lbl,
+                            &self.center_format,
+                            &confirm_rect,
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+
+                        let cancel_rect = D2D_RECT_F {
+                            left: 280.0,
+                            top: footer_top,
+                            right: 348.0,
+                            bottom: footer_bottom,
+                        };
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: cancel_rect,
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            },
+                            &btn_bg,
+                        );
+                        let cancel_lbl: Vec<u16> = "Cancel".encode_utf16().collect();
+                        dc.DrawText(
+                            &cancel_lbl,
+                            &self.center_format,
+                            &cancel_rect,
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    } else {
+                        let ref_rect = D2D_RECT_F {
+                            left: 12.0,
+                            top: footer_top,
+                            right: 118.0,
+                            bottom: footer_bottom,
+                        };
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: ref_rect,
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            },
+                            &btn_bg,
+                        );
+                        let ref_lbl: Vec<u16> = "Refresh Drives".encode_utf16().collect();
+                        dc.DrawText(
+                            &ref_lbl,
+                            &self.center_format,
+                            &ref_rect,
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    }
+                }
             }
         }
 
@@ -1092,7 +1418,7 @@ impl PillApp {
         let count = match self.active_tab {
             PillTab::Recent => self.recent_files.len(),
             PillTab::TidyUp => self.tidy_items.len(),
-            PillTab::SlowPc => 0,
+            PillTab::SlowPc | PillTab::Eject => 0,
         };
         self.geom = compute_pill_geometry_for_tab(
             monitor,
@@ -1137,6 +1463,28 @@ impl PillApp {
             self.tidy_items = scan_downloads_tidy_up(&dl, SystemTime::now());
             self.tidy_scanned = true;
         }
+    }
+
+    unsafe fn start_eject_check(&mut self, drive_letter: char, try_eject: bool) {
+        if self.eject_loading {
+            return;
+        }
+        self.eject_loading = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.eject_rx = Some(rx);
+        let hwnd_raw = self.hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let res = check_and_try_eject(drive_letter, try_eject);
+            let _ = tx.send(res);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_APP_EJECT_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     unsafe fn start_slow_pc_scan(&mut self) {
@@ -1425,6 +1773,8 @@ unsafe extern "system" fn wnd_proc(
                             app.refresh_tidy_up();
                         } else if tab == PillTab::SlowPc && app.slow_report.is_none() {
                             app.start_slow_pc_scan();
+                        } else if tab == PillTab::Eject {
+                            app.eject_drives = list_removable_drives();
                         }
                         let _ = app.update_layout_and_redraw();
                     }
@@ -1559,6 +1909,77 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                     }
+                    PillTab::Eject => {
+                        let blocker_count = app
+                            .eject_result
+                            .as_ref()
+                            .map(|r| r.blockers.len())
+                            .unwrap_or(0);
+                        let has_drive = !app.eject_drives.is_empty();
+                        if let Some(hit) = hit_test_eject(
+                            x_dip,
+                            y_dip,
+                            blocker_count,
+                            has_drive,
+                            app.pending_close.is_some(),
+                        ) {
+                            match hit {
+                                EjectHit::Check => {
+                                    if let Some(d) = app.eject_drives.first() {
+                                        let letter = d.letter;
+                                        app.pending_close = None;
+                                        app.start_eject_check(letter, false);
+                                        let _ = app.draw();
+                                    }
+                                }
+                                EjectHit::TryEject => {
+                                    if let Some(d) = app.eject_drives.first() {
+                                        let letter = d.letter;
+                                        app.pending_close = None;
+                                        app.start_eject_check(letter, true);
+                                        let _ = app.draw();
+                                    }
+                                }
+                                EjectHit::CloseBlocker(idx) => {
+                                    if let Some(b) = app
+                                        .eject_result
+                                        .as_ref()
+                                        .and_then(|r| r.blockers.get(idx))
+                                    {
+                                        if !b.is_system {
+                                            if let Some(pid) = b.pid {
+                                                app.pending_close = Some(PendingClose {
+                                                    app_name: b.app_name.clone(),
+                                                    pids: vec![pid],
+                                                });
+                                                let _ = app.draw();
+                                            }
+                                        }
+                                    }
+                                }
+                                EjectHit::ConfirmClose => {
+                                    if let Some(pc) = app.pending_close.take() {
+                                        close_app_gracefully(&pc.pids);
+                                        if let Some(d) = app.eject_drives.first() {
+                                            let letter = d.letter;
+                                            app.start_eject_check(letter, false);
+                                        }
+                                        let _ = app.draw();
+                                    }
+                                }
+                                EjectHit::CancelClose => {
+                                    app.pending_close = None;
+                                    let _ = app.draw();
+                                }
+                                EjectHit::RefreshDrives => {
+                                    app.pending_close = None;
+                                    app.eject_result = None;
+                                    app.eject_drives = list_removable_drives();
+                                    let _ = app.draw();
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1622,7 +2043,7 @@ unsafe extern "system" fn wnd_proc(
                 let new_row = match app.active_tab {
                     PillTab::Recent => hit_test_recent_file_row(y_dip, app.recent_files.len()),
                     PillTab::TidyUp => hit_test_tidy_row(y_dip, app.tidy_items.len()),
-                    PillTab::SlowPc => None,
+                    PillTab::SlowPc | PillTab::Eject => None,
                 };
                 if new_row != app.hovered_row {
                     app.hovered_row = new_row;
@@ -1680,6 +2101,22 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             if app.hovered && app.active_tab == PillTab::SlowPc {
+                let _ = app.draw();
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_EJECT_READY => {
+            app.eject_loading = false;
+            if let Some(rx) = &app.eject_rx {
+                if let Ok(res) = rx.try_recv() {
+                    if res.ejected {
+                        app.eject_drives = list_removable_drives();
+                    }
+                    app.eject_result = Some(res);
+                }
+            }
+            if app.hovered && app.active_tab == PillTab::Eject {
                 let _ = app.draw();
             }
             LRESULT(0)
