@@ -16,10 +16,14 @@ use windows::UI::Composition::{
     Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush,
+    ID2D1RenderTarget, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -480,20 +484,70 @@ impl PillApp {
         let bg_brush = dc.CreateSolidColorBrush(&bg_color, None)?;
         dc.FillRoundedRectangle(&pill_rect, &bg_brush);
 
-        let border_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.border), None)?;
-        dc.DrawRoundedRectangle(&pill_rect, &border_brush, 1.0, None);
-
-        // Status indicator dot
-        let dot_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.accent), None)?;
-        let dot_center_y = if self.hovered { 20.0 } else { h / 2.0 };
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: Vector2 {
-                    x: 18.0,
-                    y: dot_center_y,
+        // Top-lit thin bright rim (brighter on top, softer on bottom)
+        let is_light = match self.settings.theme {
+            ThemeMode::Dark => false,
+            ThemeMode::Light => true,
+            ThemeMode::FollowWindows => is_windows_light_theme(),
+        };
+        let rim_stops = if is_light {
+            [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.80 },
                 },
-                radiusX: 4.0,
-                radiusY: 4.0,
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.14 },
+                },
+            ]
+        } else {
+            [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.40 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.45,
+                    color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.16 },
+                },
+            ]
+        };
+        if let Ok(stop_col) = ID2D1RenderTarget::CreateGradientStopCollection(
+            &dc,
+            &rim_stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        ) {
+            if let Ok(rim_brush) = dc.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { x: 0.0, y: 0.0 },
+                    endPoint: Vector2 { x: 0.0, y: h },
+                },
+                None,
+                &stop_col,
+            ) {
+                let rim: ID2D1LinearGradientBrush = rim_brush;
+                dc.DrawRoundedRectangle(&pill_rect, &rim, 1.1, None);
+            }
+        } else {
+            let border_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.border), None)?;
+            dc.DrawRoundedRectangle(&pill_rect, &border_brush, 1.0, None);
+        }
+
+        // Status indicator pill
+        let dot_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.accent), None)?;
+        let dot_center_y = if self.hovered { 19.0 } else { h / 2.0 };
+        dc.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 12.0,
+                    top: dot_center_y - 3.0,
+                    right: 24.0,
+                    bottom: dot_center_y + 3.0,
+                },
+                radiusX: 3.0,
+                radiusY: 3.0,
             },
             &dot_brush,
         );
@@ -524,6 +578,29 @@ impl PillApp {
                 Default::default(),
             );
         } else {
+            // Segmented tab bar container
+            let seg_track_brush = dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: pal.text_primary.r,
+                    g: pal.text_primary.g,
+                    b: pal.text_primary.b,
+                    a: 0.06,
+                },
+                None,
+            )?;
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 28.0,
+                        top: 5.5,
+                        right: 324.0,
+                        bottom: 32.5,
+                    },
+                    radiusX: 13.5,
+                    radiusY: 13.5,
+                },
+                &seg_track_brush,
+            );
             let tab_active_bg =
                 dc.CreateSolidColorBrush(&to_d2d_color(pal.tab_active_bg), None)?;
 
@@ -537,8 +614,8 @@ impl PillApp {
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: recent_rect,
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: 12.0,
+                        radiusY: 12.0,
                     },
                     &tab_active_bg,
                 );
@@ -567,8 +644,8 @@ impl PillApp {
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: tidy_rect,
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: 12.0,
+                        radiusY: 12.0,
                     },
                     &tab_active_bg,
                 );
@@ -597,8 +674,8 @@ impl PillApp {
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: slow_rect,
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: 12.0,
+                        radiusY: 12.0,
                     },
                     &tab_active_bg,
                 );
@@ -627,8 +704,8 @@ impl PillApp {
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: eject_rect,
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: 12.0,
+                        radiusY: 12.0,
                     },
                     &tab_active_bg,
                 );
@@ -669,6 +746,7 @@ impl PillApp {
                             Default::default(),
                         );
                     } else {
+                        let btn_bg = dc.CreateSolidColorBrush(&to_d2d_color(pal.btn_bg), None)?;
                         let hover_brush =
                             dc.CreateSolidColorBrush(&to_d2d_color(pal.row_hover_bg), None)?;
                         let now = SystemTime::now();
@@ -686,8 +764,8 @@ impl PillApp {
                                         right: w - 10.0,
                                         bottom: row_bottom - 1.0,
                                     },
-                                    radiusX: 8.0,
-                                    radiusY: 8.0,
+                                    radiusX: 10.0,
+                                    radiusY: 10.0,
                                 };
                                 dc.FillRoundedRectangle(&row_bg, &hover_brush);
                             }
@@ -696,7 +774,7 @@ impl PillApp {
                             let name_rect = D2D_RECT_F {
                                 left: 18.0,
                                 top: row_top + 4.0,
-                                right: w - 18.0,
+                                right: w - 82.0,
                                 bottom: row_top + 22.0,
                             };
                             dc.DrawText(
@@ -718,7 +796,7 @@ impl PillApp {
                             let meta_rect = D2D_RECT_F {
                                 left: 18.0,
                                 top: row_top + 21.0,
-                                right: w - 18.0,
+                                right: w - 82.0,
                                 bottom: row_bottom - 3.0,
                             };
                             dc.DrawText(
@@ -729,6 +807,31 @@ impl PillApp {
                                 Default::default(),
                                 Default::default(),
                             );
+
+                            let open_rect = D2D_RECT_F {
+                                left: w - 72.0,
+                                top: row_top + 9.0,
+                                right: w - 16.0,
+                                bottom: row_bottom - 9.0,
+                            };
+                            dc.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: open_rect,
+                                    radiusX: 12.0,
+                                    radiusY: 12.0,
+                                },
+                                &btn_bg,
+                            );
+                            let open_lbl: Vec<u16> = "Open".encode_utf16().collect();
+                            dc.DrawText(
+                                &open_lbl,
+                                &self.center_format,
+                                &open_rect,
+                                &text_brush,
+                                Default::default(),
+                                Default::default(),
+                            );
+
                             if idx + 1 < self.recent_files.len() {
                                 dc.DrawLine(
                                     Vector2 { x: 16.0, y: row_bottom },
@@ -789,26 +892,41 @@ impl PillApp {
                                 dc.FillRoundedRectangle(&row_bg, &hover_brush);
                             }
 
-                            // Checkbox
-                            let box_rect = D2D1_ROUNDED_RECT {
+                            // Pill switch
+                            let sw_rect = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
-                                    left: 18.0,
-                                    top: row_top + 13.0,
-                                    right: 34.0,
-                                    bottom: row_top + 29.0,
+                                    left: 16.0,
+                                    top: row_top + 12.0,
+                                    right: 48.0,
+                                    bottom: row_top + 30.0,
                                 },
-                                radiusX: 4.0,
-                                radiusY: 4.0,
+                                radiusX: 9.0,
+                                radiusY: 9.0,
                             };
-                            if item.checked {
-                                dc.FillRoundedRectangle(&box_rect, &accent_brush);
-                            } else {
-                                dc.DrawRoundedRectangle(&box_rect, &sub_brush, 1.2, None);
-                            }
+                            dc.FillRoundedRectangle(
+                                &sw_rect,
+                                if item.checked { &accent_brush } else { &btn_bg },
+                            );
+                            let knob_x = if item.checked { 39.0 } else { 25.0 };
+                            dc.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 {
+                                        x: knob_x,
+                                        y: row_top + 21.0,
+                                    },
+                                    radiusX: 6.5,
+                                    radiusY: 6.5,
+                                },
+                                if item.checked {
+                                    &accent_text_brush
+                                } else {
+                                    &text_brush
+                                },
+                            );
 
                             let name_u16: Vec<u16> = item.name.encode_utf16().collect();
                             let name_rect = D2D_RECT_F {
-                                left: 42.0,
+                                left: 56.0,
                                 top: row_top + 4.0,
                                 right: w - 16.0,
                                 bottom: row_top + 22.0,
@@ -833,7 +951,7 @@ impl PillApp {
                             let meta = format!("{}  •  {}", format_size(item.size_bytes), reason_str);
                             let meta_u16: Vec<u16> = meta.encode_utf16().collect();
                             let meta_rect = D2D_RECT_F {
-                                left: 42.0,
+                                left: 56.0,
                                 top: row_top + 21.0,
                                 right: w - 16.0,
                                 bottom: row_bottom - 3.0,
@@ -863,8 +981,8 @@ impl PillApp {
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: move_rect,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
+                            radiusX: 14.0,
+                            radiusY: 14.0,
                         },
                         if ticked_count > 0 { &accent_brush } else { &btn_disabled },
                     );
@@ -901,8 +1019,8 @@ impl PillApp {
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: undo_rect,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
+                            radiusX: 14.0,
+                            radiusY: 14.0,
                         },
                         if undo_enabled { &btn_bg } else { &btn_disabled },
                     );
@@ -925,8 +1043,8 @@ impl PillApp {
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: rescan_rect,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
+                            radiusX: 14.0,
+                            radiusY: 14.0,
                         },
                         &btn_bg,
                     );
@@ -1058,8 +1176,8 @@ impl PillApp {
                         dc.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: confirm_rect,
-                                radiusX: 8.0,
-                                radiusY: 8.0,
+                                radiusX: 14.0,
+                                radiusY: 14.0,
                             },
                             &danger_bg,
                         );
@@ -1082,8 +1200,8 @@ impl PillApp {
                         dc.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: cancel_rect,
-                                radiusX: 8.0,
-                                radiusY: 8.0,
+                                radiusX: 14.0,
+                                radiusY: 14.0,
                             },
                             &btn_bg,
                         );
@@ -1106,8 +1224,8 @@ impl PillApp {
                         dc.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: ref_rect,
-                                radiusX: 8.0,
-                                radiusY: 8.0,
+                                radiusX: 14.0,
+                                radiusY: 14.0,
                             },
                             &accent_brush,
                         );
@@ -1166,8 +1284,8 @@ impl PillApp {
                         dc.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: chk_rect,
-                                radiusX: 8.0,
-                                radiusY: 8.0,
+                                radiusX: 14.0,
+                                radiusY: 14.0,
                             },
                             &btn_bg,
                         );
@@ -1190,8 +1308,8 @@ impl PillApp {
                         dc.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: ej_rect,
-                                radiusX: 8.0,
-                                radiusY: 8.0,
+                                radiusX: 14.0,
+                                radiusY: 14.0,
                             },
                             &accent_brush,
                         );
@@ -1340,8 +1458,8 @@ impl PillApp {
                         dc.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: confirm_rect,
-                                radiusX: 8.0,
-                                radiusY: 8.0,
+                                radiusX: 14.0,
+                                radiusY: 14.0,
                             },
                             &danger_bg,
                         );
@@ -1364,8 +1482,8 @@ impl PillApp {
                         dc.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: cancel_rect,
-                                radiusX: 8.0,
-                                radiusY: 8.0,
+                                radiusX: 14.0,
+                                radiusY: 14.0,
                             },
                             &btn_bg,
                         );
@@ -1695,8 +1813,8 @@ unsafe fn draw_slow_rows(
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: right_rect,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
+                        radiusX: 12.0,
+                        radiusY: 12.0,
                     },
                     btn_bg,
                 );
