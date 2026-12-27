@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use sysinfo::{CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{
+    CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
+};
 
 use crate::recent_files::format_size;
 
@@ -17,6 +19,7 @@ pub struct ProcessSample {
 #[derive(Debug, Clone)]
 pub struct AppUsage {
     pub display_name: String,
+    pub exe_path: Option<PathBuf>,
     pub memory_bytes: u64,
     pub cpu_percent: f32,
     pub pids: Vec<u32>,
@@ -119,11 +122,15 @@ pub fn group_processes(samples: &[ProcessSample]) -> Vec<AppUsage> {
         let sys = is_windows_system_process(&s.name, s.exe_path.as_deref(), s.pid);
         let entry = map.entry(key).or_insert_with(|| AppUsage {
             display_name: friendly_app_name(&s.name),
+            exe_path: s.exe_path.clone(),
             memory_bytes: 0,
             cpu_percent: 0.0,
             pids: Vec::new(),
             is_system: sys,
         });
+        if entry.exe_path.is_none() {
+            entry.exe_path = s.exe_path.clone();
+        }
         entry.memory_bytes = entry.memory_bytes.saturating_add(s.memory_bytes);
         entry.cpu_percent += s.cpu_percent;
         entry.pids.push(s.pid);
@@ -204,7 +211,8 @@ pub fn sample_slow_pc() -> SlowPcReport {
     sys.refresh_cpu_list(CpuRefreshKind::nothing());
     let kind = ProcessRefreshKind::nothing()
         .with_memory()
-        .with_cpu();
+        .with_cpu()
+        .with_exe(UpdateKind::OnlyIfNotSet);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
     std::thread::sleep(std::time::Duration::from_millis(350));
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);

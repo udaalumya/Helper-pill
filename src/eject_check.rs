@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::slow_pc::{friendly_app_name, is_windows_system_process};
 
@@ -11,6 +11,7 @@ pub struct RemovableDrive {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EjectBlocker {
     pub app_name: String,
+    pub exe_path: Option<PathBuf>,
     pub pid: Option<u32>,
     pub detail: String,
     pub is_system: bool,
@@ -165,6 +166,7 @@ pub fn make_blocker(raw_name: &str, pid: Option<u32>, detail: &str) -> EjectBloc
     let is_system = is_windows_system_process(raw_name, None, pid.unwrap_or(9999));
     EjectBlocker {
         app_name: friendly_app_name(raw_name),
+        exe_path: None,
         pid,
         detail: detail.to_string(),
         is_system,

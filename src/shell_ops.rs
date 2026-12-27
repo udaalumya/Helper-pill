@@ -16,6 +16,10 @@ use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, HWND,
     LPARAM, MAX_PATH, S_OK, WPARAM,
 };
+use windows::Win32::Graphics::Gdi::{
+    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -43,16 +47,20 @@ use windows::Win32::System::RestartManager::{
     RM_PROCESS_INFO,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, INFINITE,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Screenshots, ILCreateFromPathW, ILFree,
-    IShellFolder, SHBindToParent, SHGetKnownFolderPath, ShellExecuteExW, ShellExecuteW,
-    KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    SHGetFileInfoW, FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Screenshots, ILCreateFromPathW,
+    ILFree, IShellFolder, SHBindToParent, SHFILEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
+    ShellExecuteW, KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGFI_ICON,
+    SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
-    SW_SHOWNORMAL, WM_CLOSE,
+    DestroyIcon, EnumWindows, GetIconInfo, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+    PostMessageW, GW_OWNER, ICONINFO, SW_SHOWNORMAL, WM_CLOSE,
 };
 
 use crate::eject_check::{
@@ -376,6 +384,12 @@ pub fn check_and_try_eject(drive_letter: char, try_eject: bool) -> EjectCheckRes
         }
     }
 
+    for b in &mut blockers {
+        if b.exe_path.is_none() {
+            b.exe_path = b.pid.and_then(get_process_exe_path);
+        }
+    }
+
     let message = build_eject_summary(drive_letter, ejected, &blockers);
     EjectCheckResult {
         drive_letter,
@@ -440,7 +454,12 @@ pub fn run_elevated_eject_helper(drive_letter: char) -> EjectCheckResult {
 
     let raw = std::fs::read_to_string(&out_path).unwrap_or_default();
     let _ = std::fs::remove_file(&out_path);
-    let blockers = parse_eject_helper_output(&raw);
+    let mut blockers = parse_eject_helper_output(&raw);
+    for b in &mut blockers {
+        if b.exe_path.is_none() {
+            b.exe_path = b.pid.and_then(get_process_exe_path);
+        }
+    }
     let message = build_eject_summary_with_admin(drive_letter, false, &blockers, true);
     EjectCheckResult {
         drive_letter,
@@ -965,6 +984,137 @@ pub fn get_windows_accent_rgb() -> Option<(f32, f32, f32)> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DecodedIcon {
+    pub width: u32,
+    pub height: u32,
+    pub bgra_premul: Vec<u8>,
+}
+
+/// Returns the executable path for a running `pid`, if accessible without elevation.
+pub fn get_process_exe_path(pid: u32) -> Option<PathBuf> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; MAX_PATH as usize * 2];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        if ok && len > 0 {
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        } else {
+            None
+        }
+    }
+}
+
+/// Extracts the small Windows Shell icon for `path` as premultiplied 32-bit BGRA pixels.
+pub fn extract_icon_bgra(path: &Path) -> Option<DecodedIcon> {
+    unsafe {
+        let wide = to_wide_null(&path.to_string_lossy());
+        let mut shfi = SHFILEINFOW::default();
+        let mut flags = SHGFI_ICON | SHGFI_SMALLICON;
+        if !path.exists() {
+            flags |= SHGFI_USEFILEATTRIBUTES;
+        }
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut shfi),
+            size_of::<SHFILEINFOW>() as u32,
+            flags,
+        );
+        if res == 0 || shfi.hIcon.0.is_null() {
+            return None;
+        }
+        let hicon = shfi.hIcon;
+
+        let mut ii = ICONINFO::default();
+        if GetIconInfo(hicon, &mut ii).is_err() {
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+
+        let mut decoded = None;
+        if !ii.hbmColor.0.is_null() {
+            let mut bmp = BITMAP::default();
+            if GetObjectW(
+                ii.hbmColor.into(),
+                size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut _ as *mut c_void),
+            ) > 0
+                && bmp.bmWidth > 0
+                && bmp.bmHeight != 0
+            {
+                let w = bmp.bmWidth as u32;
+                let h = bmp.bmHeight.unsigned_abs();
+                let mut bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w as i32,
+                        biHeight: -(h as i32), // top-down
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut pixels = vec![0u8; (w * h * 4) as usize];
+                let hdc = GetDC(None);
+                if !hdc.0.is_null() {
+                    let lines = GetDIBits(
+                        hdc,
+                        ii.hbmColor,
+                        0,
+                        h,
+                        Some(pixels.as_mut_ptr() as *mut c_void),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    );
+                    let _ = ReleaseDC(None, hdc);
+                    if lines > 0 {
+                        let any_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+                        for px in pixels.chunks_exact_mut(4) {
+                            let a = if any_alpha {
+                                px[3]
+                            } else if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                                255
+                            } else {
+                                0
+                            };
+                            px[3] = a;
+                            let af = a as u16;
+                            px[0] = ((px[0] as u16 * af + 127) / 255) as u8;
+                            px[1] = ((px[1] as u16 * af + 127) / 255) as u8;
+                            px[2] = ((px[2] as u16 * af + 127) / 255) as u8;
+                        }
+                        decoded = Some(DecodedIcon {
+                            width: w,
+                            height: h,
+                            bgra_premul: pixels,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !ii.hbmColor.0.is_null() {
+            let _ = DeleteObject(ii.hbmColor.into());
+        }
+        if !ii.hbmMask.0.is_null() {
+            let _ = DeleteObject(ii.hbmMask.into());
+        }
+        let _ = DestroyIcon(hicon);
+        decoded
+    }
+}
+
 pub struct SingleInstanceGuard(HANDLE);
 
 impl Drop for SingleInstanceGuard {
@@ -1006,6 +1156,15 @@ mod tests {
         drop(guard);
         let guard2 = acquire_named_single_instance(PCWSTR(w_name.as_ptr()));
         assert!(guard2.is_some());
+    }
+
+    #[test]
+    fn extracts_icon_bgra_for_current_exe() {
+        let exe = std::env::current_exe().unwrap();
+        let icon = extract_icon_bgra(&exe).unwrap();
+        assert!(icon.width > 0 && icon.height > 0);
+        assert_eq!(icon.bgra_premul.len(), (icon.width * icon.height * 4) as usize);
+        assert!(icon.bgra_premul.iter().any(|&b| b != 0));
     }
 
     #[test]

@@ -1,7 +1,9 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::SystemTime;
 
 use notify::RecommendedWatcher;
@@ -17,14 +19,17 @@ use windows::UI::Composition::{
 };
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1LinearGradientBrush,
-    ID2D1RenderTarget, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1LinearGradientBrush, ID2D1RenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
@@ -103,9 +108,9 @@ use crate::settings_window::{
 };
 use crate::shell_ops::{
     check_and_try_eject, close_app_gracefully, discover_known_folders, drag_drop_file,
-    get_windows_accent_rgb, is_start_with_windows_enabled, is_windows_light_theme,
-    is_windows_transparency_enabled, list_removable_drives, open_file, run_elevated_eject_helper,
-    start_folder_watcher,
+    extract_icon_bgra, get_windows_accent_rgb, is_start_with_windows_enabled,
+    is_windows_light_theme, is_windows_transparency_enabled, list_removable_drives, open_file,
+    run_elevated_eject_helper, start_folder_watcher, DecodedIcon,
 };
 use crate::slow_pc::{sample_slow_pc, AppUsage, SlowPcReport};
 use crate::tidy_up::{
@@ -119,6 +124,7 @@ const WM_APP_FOREGROUND_CHANGED: u32 = WM_APP + 2;
 const WM_APP_FILES_CHANGED: u32 = WM_APP + 3;
 const WM_APP_SLOW_PC_READY: u32 = WM_APP + 4;
 const WM_APP_EJECT_READY: u32 = WM_APP + 5;
+const WM_APP_ICONS_READY: u32 = WM_APP + 6;
 const FULLSCREEN_TIMER_ID: usize = 1;
 const FILES_DEBOUNCE_TIMER_ID: usize = 2;
 const OPEN_DELAY_TIMER_ID: usize = 3;
@@ -173,6 +179,10 @@ struct PillApp {
     eject_loading: bool,
     eject_rx: Option<Receiver<EjectCheckResult>>,
     pending_close: Option<PendingClose>,
+    icon_cache: RefCell<HashMap<String, Option<DecodedIcon>>>,
+    icon_bitmaps: RefCell<HashMap<String, ID2D1Bitmap>>,
+    icon_req_tx: Sender<(String, PathBuf)>,
+    icon_res_rx: Receiver<(String, Option<DecodedIcon>)>,
     _watcher: Option<RecommendedWatcher>,
 
     // Keep COM / WinRT objects alive for the lifetime of the window
@@ -383,6 +393,31 @@ impl PillApp {
         settings.start_with_windows = is_start_with_windows_enabled();
         let _ = root_visual.SetOpacity(settings.opacity.alpha());
 
+        let (icon_req_tx, icon_req_rx) = std::sync::mpsc::channel::<(String, PathBuf)>();
+        let (icon_res_tx, icon_res_rx) = std::sync::mpsc::channel::<(String, Option<DecodedIcon>)>();
+        let icon_hwnd_raw = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            while let Ok((key, path)) = icon_req_rx.recv() {
+                let icon = extract_icon_bgra(&path);
+                let _ = icon_res_tx.send((key, icon));
+                while let Ok((next_key, next_path)) = icon_req_rx.try_recv() {
+                    let next_icon = extract_icon_bgra(&next_path);
+                    let _ = icon_res_tx.send((next_key, next_icon));
+                }
+                let _ = PostMessageW(
+                    Some(HWND(icon_hwnd_raw as *mut c_void)),
+                    WM_APP_ICONS_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            windows::Win32::System::Com::CoUninitialize();
+        });
+
         Ok(Self {
             hwnd,
             settings_hwnd: None,
@@ -415,6 +450,10 @@ impl PillApp {
             eject_loading: false,
             eject_rx: None,
             pending_close: None,
+            icon_cache: RefCell::new(HashMap::new()),
+            icon_bitmaps: RefCell::new(HashMap::new()),
+            icon_req_tx,
+            icon_res_rx,
             _watcher: watcher,
             _dispatcher_queue: dispatcher_queue,
             _compositor: compositor,
@@ -777,7 +816,7 @@ impl PillApp {
                             Default::default(),
                         );
                     } else {
-                        let btn_bg = dc.CreateSolidColorBrush(&to_d2d_color(pal.btn_bg), None)?;
+                        let fallback_bg = dc.CreateSolidColorBrush(&to_d2d_color(pal.btn_bg), None)?;
                         let hover_brush =
                             dc.CreateSolidColorBrush(&to_d2d_color(pal.row_hover_bg), None)?;
                         let now = SystemTime::now();
@@ -801,11 +840,26 @@ impl PillApp {
                                 dc.FillRoundedRectangle(&row_bg, &hover_brush);
                             }
 
+                            let icon_key = format!("file:{}", item.path.to_string_lossy().to_lowercase());
+                            self.draw_row_icon(
+                                &dc,
+                                &icon_key,
+                                Some(&item.path),
+                                D2D_RECT_F {
+                                    left: 16.0,
+                                    top: row_top + 10.0,
+                                    right: 36.0,
+                                    bottom: row_top + 30.0,
+                                },
+                                &fallback_bg,
+                                &accent_brush,
+                            );
+
                             let name_u16: Vec<u16> = item.name.encode_utf16().collect();
                             let name_rect = D2D_RECT_F {
-                                left: 18.0,
+                                left: 44.0,
                                 top: row_top + 4.0,
-                                right: w - 82.0,
+                                right: w - 16.0,
                                 bottom: row_top + 22.0,
                             };
                             dc.DrawText(
@@ -825,9 +879,9 @@ impl PillApp {
                             );
                             let meta_u16: Vec<u16> = meta.encode_utf16().collect();
                             let meta_rect = D2D_RECT_F {
-                                left: 18.0,
+                                left: 44.0,
                                 top: row_top + 21.0,
-                                right: w - 82.0,
+                                right: w - 16.0,
                                 bottom: row_bottom - 3.0,
                             };
                             dc.DrawText(
@@ -835,30 +889,6 @@ impl PillApp {
                                 &self.subtitle_format,
                                 &meta_rect,
                                 &sub_brush,
-                                Default::default(),
-                                Default::default(),
-                            );
-
-                            let open_rect = D2D_RECT_F {
-                                left: w - 72.0,
-                                top: row_top + 9.0,
-                                right: w - 16.0,
-                                bottom: row_bottom - 9.0,
-                            };
-                            dc.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: open_rect,
-                                    radiusX: 12.0,
-                                    radiusY: 12.0,
-                                },
-                                &btn_bg,
-                            );
-                            let open_lbl: Vec<u16> = "Open".encode_utf16().collect();
-                            dc.DrawText(
-                                &open_lbl,
-                                &self.center_format,
-                                &open_rect,
-                                &text_brush,
                                 Default::default(),
                                 Default::default(),
                             );
@@ -1136,6 +1166,7 @@ impl PillApp {
                             Default::default(),
                         );
                         draw_slow_rows(
+                            self,
                             &dc,
                             &rep.top_memory,
                             SLOW_MEM_TOP_DIP,
@@ -1147,6 +1178,7 @@ impl PillApp {
                             &text_brush,
                             &sub_brush,
                             &btn_bg,
+                            &accent_brush,
                         );
 
                         let cpu_hdr: Vec<u16> = "Top CPU".encode_utf16().collect();
@@ -1164,6 +1196,7 @@ impl PillApp {
                             Default::default(),
                         );
                         draw_slow_rows(
+                            self,
                             &dc,
                             &rep.top_cpu,
                             SLOW_CPU_TOP_DIP,
@@ -1175,6 +1208,7 @@ impl PillApp {
                             &text_brush,
                             &sub_brush,
                             &btn_bg,
+                            &accent_brush,
                         );
                     }
 
@@ -1422,6 +1456,22 @@ impl PillApp {
                             let row_top = layout.blockers_top
                                 + (idx as f32 * EJECT_BLOCKER_ROW_HEIGHT_DIP);
                             let row_bottom = row_top + EJECT_BLOCKER_ROW_HEIGHT_DIP;
+
+                            let icon_key = format!("app:{}", b.app_name.to_ascii_lowercase());
+                            self.draw_row_icon(
+                                &dc,
+                                &icon_key,
+                                b.exe_path.as_deref(),
+                                D2D_RECT_F {
+                                    left: 16.0,
+                                    top: row_top + 8.0,
+                                    right: 34.0,
+                                    bottom: row_top + 26.0,
+                                },
+                                &btn_bg,
+                                &accent_brush,
+                            );
+
                             let title = match b.pid {
                                 Some(pid) => format!("{} (PID {})", b.app_name, pid),
                                 None => b.app_name.clone(),
@@ -1431,7 +1481,7 @@ impl PillApp {
                                 &title_u16,
                                 &self.row_name_format,
                                 &D2D_RECT_F {
-                                    left: 16.0,
+                                    left: 42.0,
                                     top: row_top,
                                     right: 280.0,
                                     bottom: row_top + 18.0,
@@ -1446,7 +1496,7 @@ impl PillApp {
                                 &detail_u16,
                                 &self.subtitle_format,
                                 &D2D_RECT_F {
-                                    left: 16.0,
+                                    left: 42.0,
                                     top: row_top + 17.0,
                                     right: 280.0,
                                     bottom: row_bottom,
@@ -1832,10 +1882,101 @@ impl PillApp {
             }
         }
     }}
+
+    unsafe fn draw_row_icon(
+        &self,
+        dc: &ID2D1DeviceContext,
+        key: &str,
+        path: Option<&Path>,
+        rect: D2D_RECT_F,
+        fallback_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+        accent_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    ) {
+        unsafe {
+            if let Some(p) = path {
+                if let Some(bmp) = self.icon_bitmaps.borrow().get(key) {
+                    ID2D1RenderTarget::DrawBitmap(
+                        dc,
+                        bmp,
+                        Some(&rect),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                    return;
+                }
+
+                let cached_decoded = self.icon_cache.borrow().get(key).cloned();
+                match cached_decoded {
+                    Some(Some(decoded)) => {
+                        let props = D2D1_BITMAP_PROPERTIES {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                        };
+                        if let Ok(bmp) = ID2D1RenderTarget::CreateBitmap(
+                            dc,
+                            D2D_SIZE_U {
+                                width: decoded.width,
+                                height: decoded.height,
+                            },
+                            Some(decoded.bgra_premul.as_ptr() as *const c_void),
+                            decoded.width * 4,
+                            &props,
+                        ) {
+                            ID2D1RenderTarget::DrawBitmap(
+                                dc,
+                                &bmp,
+                                Some(&rect),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                            self.icon_bitmaps.borrow_mut().insert(key.to_string(), bmp);
+                            return;
+                        }
+                    }
+                    Some(None) => {}
+                    None => {
+                        self.icon_cache.borrow_mut().insert(key.to_string(), None);
+                        let _ = self.icon_req_tx.send((key.to_string(), p.to_path_buf()));
+                    }
+                }
+            }
+
+            // Fallback icon: crisp rounded badge with a subtle inner accent mark
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                },
+                fallback_bg,
+            );
+            let pad = 4.0;
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.left + pad,
+                        top: rect.top + pad,
+                        right: rect.right - pad,
+                        bottom: rect.top + pad + 3.0,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                },
+                accent_brush,
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_slow_rows(
+    app: &PillApp,
     dc: &ID2D1DeviceContext,
     items: &[AppUsage],
     top_dip: f32,
@@ -1847,11 +1988,27 @@ unsafe fn draw_slow_rows(
     text_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     sub_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     btn_bg: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    accent_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
     unsafe {
         for (idx, item) in items.iter().take(3).enumerate() {
             let row_top = top_dip + (idx as f32 * SLOW_ROW_HEIGHT_DIP);
             let row_bottom = row_top + SLOW_ROW_HEIGHT_DIP;
+
+            let icon_key = format!("app:{}", item.display_name.to_ascii_lowercase());
+            app.draw_row_icon(
+                dc,
+                &icon_key,
+                item.exe_path.as_deref(),
+                D2D_RECT_F {
+                    left: 16.0,
+                    top: row_top + 7.0,
+                    right: 34.0,
+                    bottom: row_top + 25.0,
+                },
+                btn_bg,
+                accent_brush,
+            );
 
             let metric = if is_memory {
                 format_size(item.memory_bytes)
@@ -1868,7 +2025,7 @@ unsafe fn draw_slow_rows(
                 &label_u16,
                 name_format,
                 &D2D_RECT_F {
-                    left: 16.0,
+                    left: 42.0,
                     top: row_top,
                     right: w - 78.0,
                     bottom: row_bottom,
@@ -2533,6 +2690,24 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             if app.hovered && app.active_tab == PillTab::Eject {
+                let _ = app.draw();
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_ICONS_READY => {
+            {
+                let mut cache = app.icon_cache.borrow_mut();
+                while let Ok((key, icon)) = app.icon_res_rx.try_recv() {
+                    cache.insert(key, icon);
+                }
+            }
+            if app.hovered
+                && matches!(
+                    app.active_tab,
+                    PillTab::Recent | PillTab::SlowPc | PillTab::Eject
+                )
+            {
                 let _ = app.draw();
             }
             LRESULT(0)
