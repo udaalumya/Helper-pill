@@ -1,6 +1,6 @@
 # Helper Pill
 
-A small pill at the top of your Windows 11 screen for everyday PC annoyances. Written in Rust. Early version (0.1.2).
+A small pill at the top of your Windows 11 screen for everyday PC annoyances. Written in Rust. Early version (0.2.0).
 
 ## Features
 
