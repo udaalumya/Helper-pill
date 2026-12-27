@@ -192,18 +192,48 @@ pub fn is_ejectable_bus_and_media(
     matches!(bus_type, BUS_USB | BUS_SD | BUS_MMC | BUS_1394)
 }
 
-pub fn build_eject_summary(
+pub fn parse_eject_helper_output(raw: &str) -> Vec<EjectBlocker> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(exe) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let pid = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+        let detail = parts.next().map(str::trim).unwrap_or("");
+        if !out
+            .iter()
+            .any(|b: &EjectBlocker| b.pid == pid && b.app_name == friendly_app_name(exe))
+        {
+            out.push(make_blocker(exe, pid, detail));
+        }
+    }
+    out
+}
+
+pub fn build_eject_summary_with_admin(
     drive_letter: char,
     ejected: bool,
     blockers: &[EjectBlocker],
+    admin_checked: bool,
 ) -> String {
     if ejected {
         format!("Ejected {drive_letter}: safely.")
     } else if !blockers.is_empty() {
         format!("{drive_letter}: may be in use by:")
+    } else if admin_checked {
+        "Windows is using it, but no app could be identified. Don't unplug.".to_string()
     } else {
-        format!("{drive_letter}: may be in use by an open folder or background handle.")
+        format!("{drive_letter}: couldn't be ejected. Find what's using it to check open files.")
     }
+}
+
+pub fn build_eject_summary(
+    drive_letter: char,
+    ejected: bool,
+    blockers: &[EjectBlocker],
+) -> String {
+    build_eject_summary_with_admin(drive_letter, ejected, blockers, false)
 }
 
 #[cfg(test)]
@@ -226,8 +256,16 @@ mod tests {
         );
         assert_eq!(
             build_eject_summary('F', false, &[]),
-            "F: may be in use by an open folder or background handle."
+            "F: couldn't be ejected. Find what's using it to check open files."
         );
+        assert_eq!(
+            build_eject_summary_with_admin('F', false, &[], true),
+            "Windows is using it, but no app could be identified. Don't unplug."
+        );
+        let parsed = parse_eject_helper_output("Code.exe\t1234\tM:\\notes.txt\n");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].pid, Some(1234));
+        assert_eq!(parsed[0].detail, "M:\\notes.txt");
         let b = vec![make_blocker("notepad.exe", Some(1234), "Open file")];
         assert!(!b[0].is_system);
         assert_eq!(build_eject_summary('F', false, &b), "F: may be in use by:");

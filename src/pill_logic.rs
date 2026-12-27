@@ -51,9 +51,37 @@ pub const SLOW_MEM_TOP_DIP: f32 = 94.0;
 pub const SLOW_CPU_TOP_DIP: f32 = 212.0;
 pub const SLOW_ROW_HEIGHT_DIP: f32 = 32.0;
 
-pub const EJECT_HEIGHT_DIP: f32 = 268.0;
-pub const EJECT_LIST_TOP_DIP: f32 = 104.0;
-pub const EJECT_ROW_HEIGHT_DIP: f32 = 32.0;
+pub const EJECT_HEIGHT_DIP: f32 = 308.0;
+pub const EJECT_DRIVES_TOP_DIP: f32 = 42.0;
+pub const EJECT_DRIVE_ROW_HEIGHT_DIP: f32 = 28.0;
+pub const EJECT_BLOCKER_ROW_HEIGHT_DIP: f32 = 36.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EjectLayout {
+    pub drives_top: f32,
+    pub visible_drives: usize,
+    pub status_top: f32,
+    pub status_bottom: f32,
+    pub blockers_top: f32,
+    pub footer_top: f32,
+}
+
+pub fn eject_layout(drive_count: usize) -> EjectLayout {
+    let visible_drives = drive_count.min(4);
+    let rows = visible_drives.max(1) as f32;
+    let drives_bottom = EJECT_DRIVES_TOP_DIP + rows * EJECT_DRIVE_ROW_HEIGHT_DIP;
+    let status_top = drives_bottom + 4.0;
+    let status_bottom = status_top + 30.0;
+    let blockers_top = status_bottom + 2.0;
+    EjectLayout {
+        drives_top: EJECT_DRIVES_TOP_DIP,
+        visible_drives,
+        status_top,
+        status_bottom,
+        blockers_top,
+        footer_top: EJECT_HEIGHT_DIP - 40.0,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillTab {
@@ -81,13 +109,11 @@ pub enum SlowPcHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EjectHit {
-    CycleDrive,
-    Check,
-    TryEject,
+    EjectDrive(usize),
+    FindWithAdmin,
     CloseBlocker(usize),
     ConfirmClose,
     CancelClose,
-    RefreshDrives,
 }
 
 const TOP_MARGIN_DIP: f32 = 10.0;
@@ -439,45 +465,54 @@ pub fn hit_test_tab_bar(x_dip: f32, y_dip: f32) -> Option<PillTab> {
     }
 }
 
-/// Hit-tests controls and Close buttons on the Eject tab.
+/// Hit-tests per-drive Eject buttons, "Find what's using it", and Close buttons on the Eject tab.
 pub fn hit_test_eject(
     x_dip: f32,
     y_dip: f32,
+    drive_count: usize,
     blocker_count: usize,
-    has_drive: bool,
+    can_find_with_admin: bool,
     has_pending_close: bool,
 ) -> Option<EjectHit> {
-    if has_drive && (42.0..=70.0).contains(&y_dip) {
-        if (16.0..=174.0).contains(&x_dip) {
-            return Some(EjectHit::CycleDrive);
-        }
-        if (180.0..=256.0).contains(&x_dip) {
-            return Some(EjectHit::Check);
-        }
-        if (262.0..=348.0).contains(&x_dip) {
-            return Some(EjectHit::TryEject);
+    let layout = eject_layout(drive_count);
+
+    if layout.visible_drives > 0
+        && (276.0..=348.0).contains(&x_dip)
+        && y_dip >= layout.drives_top
+    {
+        let idx = ((y_dip - layout.drives_top) / EJECT_DRIVE_ROW_HEIGHT_DIP).floor() as usize;
+        if idx < layout.visible_drives
+            && y_dip < layout.drives_top + (layout.visible_drives as f32) * EJECT_DRIVE_ROW_HEIGHT_DIP
+        {
+            return Some(EjectHit::EjectDrive(idx));
         }
     }
 
-    if (288.0..=348.0).contains(&x_dip) && y_dip >= EJECT_LIST_TOP_DIP {
-        let idx = ((y_dip - EJECT_LIST_TOP_DIP) / EJECT_ROW_HEIGHT_DIP).floor() as usize;
-        if idx < blocker_count.min(4) && y_dip < EJECT_LIST_TOP_DIP + 4.0 * EJECT_ROW_HEIGHT_DIP {
+    if can_find_with_admin
+        && (16.0..=186.0).contains(&x_dip)
+        && (layout.blockers_top + 4.0..=layout.blockers_top + 32.0).contains(&y_dip)
+    {
+        return Some(EjectHit::FindWithAdmin);
+    }
+
+    let visible_blockers = blocker_count.min(3);
+    if visible_blockers > 0 && (288.0..=348.0).contains(&x_dip) && y_dip >= layout.blockers_top {
+        let idx = ((y_dip - layout.blockers_top) / EJECT_BLOCKER_ROW_HEIGHT_DIP).floor() as usize;
+        if idx < visible_blockers
+            && y_dip < layout.blockers_top + (visible_blockers as f32) * EJECT_BLOCKER_ROW_HEIGHT_DIP
+        {
             return Some(EjectHit::CloseBlocker(idx));
         }
     }
 
-    let footer_top = EJECT_HEIGHT_DIP - 40.0;
+    let footer_top = layout.footer_top;
     let footer_bottom = EJECT_HEIGHT_DIP - 10.0;
-    if (footer_top..=footer_bottom).contains(&y_dip) {
-        if has_pending_close {
-            if (200.0..=274.0).contains(&x_dip) {
-                return Some(EjectHit::ConfirmClose);
-            }
-            if (280.0..=348.0).contains(&x_dip) {
-                return Some(EjectHit::CancelClose);
-            }
-        } else if (12.0..=118.0).contains(&x_dip) {
-            return Some(EjectHit::RefreshDrives);
+    if has_pending_close && (footer_top..=footer_bottom).contains(&y_dip) {
+        if (200.0..=274.0).contains(&x_dip) {
+            return Some(EjectHit::ConfirmClose);
+        }
+        if (280.0..=348.0).contains(&x_dip) {
+            return Some(EjectHit::CancelClose);
         }
     }
 
@@ -636,15 +671,20 @@ mod tests {
         assert_eq!(hit_test_tab_bar(340.0, 18.0), None);
 
         assert_eq!(
-            hit_test_eject(210.0, 55.0, 0, true, false),
-            Some(EjectHit::Check)
+            hit_test_eject(300.0, 50.0, 2, 0, false, false),
+            Some(EjectHit::EjectDrive(0))
         );
         assert_eq!(
-            hit_test_eject(300.0, 55.0, 0, true, false),
-            Some(EjectHit::TryEject)
+            hit_test_eject(300.0, 78.0, 2, 0, false, false),
+            Some(EjectHit::EjectDrive(1))
+        );
+        let layout = eject_layout(2);
+        assert_eq!(
+            hit_test_eject(100.0, layout.blockers_top + 10.0, 2, 0, true, false),
+            Some(EjectHit::FindWithAdmin)
         );
         assert_eq!(
-            hit_test_eject(310.0, EJECT_LIST_TOP_DIP + 10.0, 2, true, false),
+            hit_test_eject(310.0, layout.blockers_top + 10.0, 2, 2, false, false),
             Some(EjectHit::CloseBlocker(0))
         );
 

@@ -43,11 +43,12 @@ use windows::Win32::System::RestartManager::{
     RM_PROCESS_INFO,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Screenshots, ILCreateFromPathW, ILFree,
-    IShellFolder, SHBindToParent, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT,
+    IShellFolder, SHBindToParent, SHGetKnownFolderPath, ShellExecuteExW, ShellExecuteW,
+    KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
@@ -55,9 +56,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::eject_check::{
-    build_eject_summary, is_clean_eject_result, is_ejectable_bus_and_media, make_blocker,
-    matches_eject_attempt, parse_kernel_pnp_225_event, EjectBlocker, EjectCheckResult,
-    RemovableDrive,
+    build_eject_summary, build_eject_summary_with_admin, is_clean_eject_result,
+    is_ejectable_bus_and_media, make_blocker, matches_eject_attempt, parse_eject_helper_output,
+    parse_kernel_pnp_225_event, EjectBlocker, EjectCheckResult, RemovableDrive,
 };
 use crate::recent_files::FolderSource;
 
@@ -379,6 +380,71 @@ pub fn check_and_try_eject(drive_letter: char, try_eject: bool) -> EjectCheckRes
     EjectCheckResult {
         drive_letter,
         ejected,
+        message,
+        blockers,
+    }
+}
+
+/// Launches the separate read-only `eject_helper.exe` with UAC elevation to inspect
+/// open file/folder handles, running executables, and loaded modules on `drive_letter:`.
+pub fn run_elevated_eject_helper(drive_letter: char) -> EjectCheckResult {
+    let helper_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("eject_helper.exe")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("eject_helper.exe"));
+
+    let out_path = std::env::temp_dir().join(format!(
+        "helper_pill_eject_{}_{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+
+    let w_exe = to_wide_null(&helper_path.to_string_lossy());
+    let params = format!("--drive {drive_letter} --out \"{}\"", out_path.display());
+    let w_params = to_wide_null(&params);
+
+    let launched = unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(w_exe.as_ptr()),
+            lpParameters: PCWSTR(w_params.as_ptr()),
+            nShow: 0, // SW_HIDE
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut sei).is_ok() {
+            if !sei.hProcess.is_invalid() {
+                let _ = WaitForSingleObject(sei.hProcess, INFINITE);
+                let _ = CloseHandle(sei.hProcess);
+            }
+            true
+        } else {
+            false
+        }
+    };
+
+    if !launched {
+        let _ = std::fs::remove_file(&out_path);
+        return EjectCheckResult {
+            drive_letter,
+            ejected: false,
+            message: "Admin check cancelled or unavailable. Don't unplug.".to_string(),
+            blockers: Vec::new(),
+        };
+    }
+
+    let raw = std::fs::read_to_string(&out_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    let blockers = parse_eject_helper_output(&raw);
+    let message = build_eject_summary_with_admin(drive_letter, false, &blockers, true);
+    EjectCheckResult {
+        drive_letter,
+        ejected: false,
         message,
         blockers,
     }
