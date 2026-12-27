@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fs::File;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -75,13 +75,45 @@ fn main() {
     };
 
     let findings = inspect_drive_usage(drive);
-    if let Ok(mut f) = File::create(out) {
-        for (exe_name, pid, detail) in findings {
-            let clean_exe = exe_name.replace(['\t', '\r', '\n'], " ");
-            let clean_detail = detail.replace(['\t', '\r', '\n'], " ");
-            let _ = writeln!(f, "{clean_exe}\t{pid}\t{clean_detail}");
-        }
+    let _ = write_findings_safely(Path::new(&out), &findings);
+}
+
+/// Writes findings only to a brand-new `helper_pill_eject_*.txt` file inside `%TEMP%`.
+/// Refuses to overwrite any existing file or write outside the temp directory.
+fn write_findings_safely(out_path: &Path, findings: &[(String, u32, String)]) -> io::Result<()> {
+    let file_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing output file name"))?;
+    if !file_name.starts_with("helper_pill_eject_") || !file_name.ends_with(".txt") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid output file name",
+        ));
     }
+
+    let parent = out_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
+    let canon_parent = std::fs::canonicalize(parent)?;
+    let canon_temp = std::fs::canonicalize(std::env::temp_dir())?;
+    if canon_parent != canon_temp {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "output path must be inside temp directory",
+        ));
+    }
+
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out_path)?;
+    for (exe_name, pid, detail) in findings {
+        let clean_exe = exe_name.replace(['\t', '\r', '\n'], " ");
+        let clean_detail = detail.replace(['\t', '\r', '\n'], " ");
+        writeln!(f, "{clean_exe}\t{pid}\t{clean_detail}")?;
+    }
+    Ok(())
 }
 
 fn inspect_drive_usage(drive: char) -> Vec<(String, u32, String)> {
@@ -349,5 +381,29 @@ fn collect_open_file_handles_on_drive(
                 let _ = CloseHandle(h);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_to_overwrite_existing_file_or_escape_temp_dir() {
+        let existing = std::env::temp_dir().join(format!(
+            "helper_pill_eject_test_existing_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&existing, b"keep-me").unwrap();
+        let res = write_findings_safely(&existing, &[("app.exe".into(), 1, "X:\\a".into())]);
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+        let _ = std::fs::remove_file(&existing);
+
+        let outside = Path::new("helper_pill_eject_outside.txt");
+        assert!(write_findings_safely(outside, &[]).is_err());
+
+        let bad_name = std::env::temp_dir().join("not_allowed.txt");
+        assert!(write_findings_safely(&bad_name, &[]).is_err());
     }
 }

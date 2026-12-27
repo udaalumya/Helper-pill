@@ -171,6 +171,11 @@ pub fn make_blocker(raw_name: &str, pid: Option<u32>, detail: &str) -> EjectBloc
     }
 }
 
+pub fn has_resolved_file_or_folder(detail: &str) -> bool {
+    let trimmed = detail.trim();
+    !trimmed.is_empty() && trimmed != "Open file on drive" && trimmed != "Eject veto log"
+}
+
 pub fn is_ejectable_bus_and_media(
     drive_type: u32,
     bus_type: i32,
@@ -325,5 +330,14 @@ mod tests {
         assert!(!is_ejectable_bus_and_media(3, 17, true));
         // Empty USB card reader slots -> hidden
         assert!(!is_ejectable_bus_and_media(2, 7, false));
+    }
+
+    #[test]
+    fn recognizes_unresolved_vs_resolved_blocker_details() {
+        assert!(!has_resolved_file_or_folder("Open file on drive"));
+        assert!(!has_resolved_file_or_folder("Eject veto log"));
+        assert!(!has_resolved_file_or_folder(""));
+        assert!(has_resolved_file_or_folder("Video-75730.mp4"));
+        assert!(has_resolved_file_or_folder(r"I:\DCIM\100EOS7D\clip.mp4"));
     }
 }

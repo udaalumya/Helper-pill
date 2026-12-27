@@ -488,11 +488,20 @@ pub fn hit_test_eject(
         }
     }
 
-    if can_find_with_admin
-        && (16.0..=186.0).contains(&x_dip)
-        && (layout.blockers_top + 4.0..=layout.blockers_top + 32.0).contains(&y_dip)
-    {
-        return Some(EjectHit::FindWithAdmin);
+    if can_find_with_admin {
+        if blocker_count == 0
+            && (16.0..=186.0).contains(&x_dip)
+            && (layout.blockers_top + 4.0..=layout.blockers_top + 32.0).contains(&y_dip)
+        {
+            return Some(EjectHit::FindWithAdmin);
+        }
+        if blocker_count > 0
+            && !has_pending_close
+            && (16.0..=186.0).contains(&x_dip)
+            && (layout.footer_top..=EJECT_HEIGHT_DIP - 10.0).contains(&y_dip)
+        {
+            return Some(EjectHit::FindWithAdmin);
+        }
     }
 
     let visible_blockers = blocker_count.min(3);
@@ -681,6 +690,10 @@ mod tests {
         let layout = eject_layout(2);
         assert_eq!(
             hit_test_eject(100.0, layout.blockers_top + 10.0, 2, 0, true, false),
+            Some(EjectHit::FindWithAdmin)
+        );
+        assert_eq!(
+            hit_test_eject(100.0, layout.footer_top + 10.0, 2, 1, true, false),
             Some(EjectHit::FindWithAdmin)
         );
         assert_eq!(

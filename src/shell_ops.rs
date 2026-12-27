@@ -453,11 +453,60 @@ pub fn run_elevated_eject_helper(drive_letter: char) -> EjectCheckResult {
 fn find_open_file_blockers(drive_letter: char) -> Vec<EjectBlocker> {
     let root = PathBuf::from(format!("{drive_letter}:\\"));
     let mut paths = Vec::new();
-    collect_shallow_files(&root, 0, 2, 150, &mut paths);
+    collect_shallow_files(&root, 0, 4, 500, &mut paths);
     if paths.is_empty() {
         return Vec::new();
     }
 
+    let raw_blockers = rm_query_pids(&paths);
+    if raw_blockers.is_empty() {
+        return Vec::new();
+    }
+
+    let mut pid_to_file = std::collections::HashMap::new();
+    find_locked_files_for_pids(&paths, &mut pid_to_file);
+
+    let mut result = Vec::new();
+    for (pid, app) in raw_blockers {
+        if !result.iter().any(|b: &EjectBlocker| b.pid == Some(pid)) {
+            let detail = pid_to_file
+                .get(&pid)
+                .map(String::as_str)
+                .unwrap_or("Open file on drive");
+            result.push(make_blocker(&app, Some(pid), detail));
+        }
+    }
+    result
+}
+
+fn find_locked_files_for_pids(
+    paths: &[PathBuf],
+    pid_to_file: &mut std::collections::HashMap<u32, String>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let hits = rm_query_pids(paths);
+    if hits.is_empty() {
+        return;
+    }
+    if paths.len() == 1 {
+        let name = paths[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| paths[0].to_string_lossy().into_owned());
+        for (pid, _) in hits {
+            pid_to_file.entry(pid).or_insert_with(|| name.clone());
+        }
+        return;
+    }
+    let mid = paths.len() / 2;
+    find_locked_files_for_pids(&paths[..mid], pid_to_file);
+    find_locked_files_for_pids(&paths[mid..], pid_to_file);
+}
+
+fn rm_query_pids(paths: &[PathBuf]) -> Vec<(u32, String)> {
     unsafe {
         let mut session = 0u32;
         let mut key_buf = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
@@ -500,10 +549,7 @@ fn find_open_file_blockers(drive_letter: char) -> Vec<EjectBlocker> {
                             .position(|&c| c == 0)
                             .unwrap_or(info.strAppName.len())],
                     );
-                    let pid = info.Process.dwProcessId;
-                    if !result.iter().any(|b: &EjectBlocker| b.pid == Some(pid)) {
-                        result.push(make_blocker(&app, Some(pid), "Open file on drive"));
-                    }
+                    result.push((info.Process.dwProcessId, app));
                 }
             }
         }

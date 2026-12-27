@@ -7,7 +7,7 @@ A small pill at the top of your Windows 11 screen for everyday PC annoyances. Wr
 - **Recent:** newest files from Downloads, Desktop and Screenshots. Click to open, or drag into another app.
 - **Tidy-up:** finds `.exe`/`.msi` installers older than 30 days and exact duplicates. Nothing is ticked by default. Ticked files move to `Downloads\To review`.
 - **Slow PC:** shows the apps using the most memory and processor, and can ask an app to close after you confirm.
-- **Eject:** tries to eject a USB drive and shows which apps may be using it.
+- **Eject:** lists each connected USB or removable drive on its own row with an **Eject** button, and updates automatically when drives are plugged in or removed. Ejects without admin rights first; if blocked and no app can be named, **Find what's using it** launches a separate read-only elevated helper (`eject_helper.exe`) to check open files, folders, running programs, and loaded modules on that drive.
 - **Settings:** right-click the tray icon and choose **Settings** to configure **General** (Start with Windows), **Behaviour** (open on Hover or Click, delay, hide in fullscreen), and **Appearance** (Theme, Accent, Size, Opacity).
 
 The pill uses Windows 11 backdrop blur (with a solid fallback when transparency effects are off), expands on hover by default, and hides during fullscreen apps. To quit, right-click its tray icon.
@@ -32,4 +32,4 @@ cargo test
 cargo build --release
 ```
 
-The program is created at `target\release\helper-pill.exe`.
+The program is created at `target\release\helper-pill.exe` (alongside `target\release\eject_helper.exe` for optional read-only admin eject checks).

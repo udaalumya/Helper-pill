@@ -78,7 +78,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::eject_check::{EjectCheckResult, RemovableDrive};
+use crate::eject_check::{has_resolved_file_or_folder, EjectCheckResult, RemovableDrive};
 use crate::pill_logic::{
     compute_pill_geometry_for_tab, compute_pill_geometry_scaled, hit_test_eject,
     hit_test_recent_file_row, hit_test_slow_pc, hit_test_tab_bar, hit_test_tidy_action,
@@ -1354,12 +1354,20 @@ impl PillApp {
 
                     let can_find_with_admin = !self.eject_loading
                         && !self.eject_admin_checked
-                        && self
-                            .eject_result
-                            .as_ref()
-                            .is_some_and(|r| !r.ejected && r.blockers.is_empty());
+                        && self.eject_result.as_ref().is_some_and(|r| {
+                            !r.ejected
+                                && (r.blockers.is_empty()
+                                    || r.blockers
+                                        .iter()
+                                        .any(|b| !has_resolved_file_or_folder(&b.detail)))
+                        });
 
-                    if can_find_with_admin {
+                    let has_blockers = self
+                        .eject_result
+                        .as_ref()
+                        .is_some_and(|r| !r.blockers.is_empty());
+
+                    if can_find_with_admin && !has_blockers {
                         let find_rect = D2D_RECT_F {
                             left: 16.0,
                             top: layout.blockers_top + 4.0,
@@ -1526,6 +1534,30 @@ impl PillApp {
                             &cancel_lbl,
                             &self.center_format,
                             &cancel_rect,
+                            &text_brush,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    } else if can_find_with_admin && has_blockers {
+                        let find_rect = D2D_RECT_F {
+                            left: 16.0,
+                            top: footer_top,
+                            right: 186.0,
+                            bottom: footer_bottom,
+                        };
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: find_rect,
+                                radiusX: 14.0,
+                                radiusY: 14.0,
+                            },
+                            &btn_bg,
+                        );
+                        let find_lbl: Vec<u16> = "Find what's using it".encode_utf16().collect();
+                        dc.DrawText(
+                            &find_lbl,
+                            &self.center_format,
+                            &find_rect,
                             &text_brush,
                             Default::default(),
                             Default::default(),
@@ -2196,10 +2228,13 @@ unsafe extern "system" fn wnd_proc(
                             .unwrap_or(0);
                         let can_find_with_admin = !app.eject_loading
                             && !app.eject_admin_checked
-                            && app
-                                .eject_result
-                                .as_ref()
-                                .is_some_and(|r| !r.ejected && r.blockers.is_empty());
+                            && app.eject_result.as_ref().is_some_and(|r| {
+                                !r.ejected
+                                    && (r.blockers.is_empty()
+                                        || r.blockers
+                                            .iter()
+                                            .any(|b| !has_resolved_file_or_folder(&b.detail)))
+                            });
                         if let Some(hit) = hit_test_eject(
                             x_dip,
                             y_dip,
