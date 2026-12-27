@@ -65,25 +65,28 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, KillTimer,
-    LoadCursorW, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed,
+    KillTimer, LoadCursorW, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CREATESTRUCTW, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, HICON, HWND_TOPMOST,
-    IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MA_NOACTIVATE, MF_SEPARATOR,
-    MF_STRING, MSG, SM_CXDRAG, SM_CXSMICON, SM_CYDRAG, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TranslateMessage, CREATESTRUCTW, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GWL_STYLE, HICON,
+    HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MA_NOACTIVATE,
+    MF_SEPARATOR, MF_STRING, MSG, SM_CXDRAG, SM_CXSMICON, SM_CYDRAG, SM_CYSMICON, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::eject_check::{has_resolved_file_or_folder, EjectCheckResult, RemovableDrive};
 use crate::pill_logic::{
-    compute_pill_geometry_for_tab, compute_pill_geometry_scaled, hit_test_eject,
-    hit_test_recent_file_row, hit_test_slow_pc, hit_test_tab_bar, hit_test_tidy_action,
-    hit_test_tidy_row, is_rect_covering_monitor, is_shell_desktop_class, resolve_palette_glass,
-    should_hide_for_fullscreen, EjectHit, PillGeometry, PillPalette, PillTab, Rect, Rgba,
+    compute_pill_geometry_for_tab, compute_pill_geometry_with_mode,
+    hit_test_eject, hit_test_recent_file_row, hit_test_slow_pc, hit_test_tab_bar,
+    hit_test_tidy_action, hit_test_tidy_row, is_rect_covering_monitor, is_shell_desktop_class,
+    resolve_collapsed_mode, resolve_palette_glass, should_hide_for_fullscreen, CollapsedMode,
+    EjectHit, PillGeometry, PillPalette, PillTab, Rect, Rgba,
     SlowPcHit, TidyAction, AMBER_ACCENT_RGB, EJECT_BLOCKER_ROW_HEIGHT_DIP,
     EJECT_DRIVE_ROW_HEIGHT_DIP, eject_layout, MAX_RECENT_FILES, MAX_TIDY_VISIBLE,
     RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP, SLOW_CPU_TOP_DIP, SLOW_MEM_TOP_DIP,
@@ -151,6 +154,8 @@ struct PillApp {
     drag_candidate: Option<(usize, i32, i32)>,
     tracking_leave: bool,
     hidden_for_fullscreen: bool,
+    minimized_for_max: bool,
+    hovering_thin_line: bool,
     geom: PillGeometry,
     known_folders: Vec<(FolderSource, PathBuf)>,
     recent_files: Vec<RecentFile>,
@@ -391,6 +396,8 @@ impl PillApp {
             drag_candidate: None,
             tracking_leave: false,
             hidden_for_fullscreen: false,
+            minimized_for_max: false,
+            hovering_thin_line: false,
             geom: initial_geom,
             known_folders,
             recent_files,
@@ -540,22 +547,27 @@ impl PillApp {
             dc.DrawRoundedRectangle(&pill_rect, &border_brush, 1.0, None);
         }
 
-        // Status indicator pill
+        let is_thin_line = !self.hovered
+            && resolve_collapsed_mode(self.minimized_for_max, self.hovering_thin_line)
+                == CollapsedMode::ThinLine;
+
         let dot_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.accent), None)?;
-        let dot_center_y = if self.hovered { 19.0 } else { h / 2.0 };
-        dc.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 12.0,
-                    top: dot_center_y - 3.0,
-                    right: 24.0,
-                    bottom: dot_center_y + 3.0,
+        if !is_thin_line {
+            let dot_center_y = if self.hovered { 19.0 } else { h / 2.0 };
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 12.0,
+                        top: dot_center_y - 3.0,
+                        right: 24.0,
+                        bottom: dot_center_y + 3.0,
+                    },
+                    radiusX: 3.0,
+                    radiusY: 3.0,
                 },
-                radiusX: 3.0,
-                radiusY: 3.0,
-            },
-            &dot_brush,
-        );
+                &dot_brush,
+            );
+        }
 
         let text_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.text_primary), None)?;
         let sub_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.text_secondary), None)?;
@@ -566,7 +578,21 @@ impl PillApp {
         let accent_text_brush =
             dc.CreateSolidColorBrush(&to_d2d_color(pal.accent_text), None)?;
 
-        if !self.hovered {
+        if is_thin_line {
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: w / 2.0 - 16.0,
+                        top: h / 2.0 - 1.0,
+                        right: w / 2.0 + 16.0,
+                        bottom: h / 2.0 + 1.0,
+                    },
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                },
+                &dot_brush,
+            );
+        } else if !self.hovered {
             let title: Vec<u16> = "Helper Pill".encode_utf16().collect();
             let title_rect = D2D_RECT_F {
                 left: 30.0,
@@ -1579,13 +1605,16 @@ impl PillApp {
             PillTab::TidyUp => self.tidy_items.len(),
             PillTab::SlowPc | PillTab::Eject => 0,
         };
-        self.geom = compute_pill_geometry_scaled(
+        let collapsed_mode =
+            resolve_collapsed_mode(self.minimized_for_max, self.hovering_thin_line);
+        self.geom = compute_pill_geometry_with_mode(
             monitor,
             self.dpi,
             self.hovered,
             self.active_tab,
             count,
             self.settings.size.scale(),
+            collapsed_mode,
         );
 
         SetWindowPos(
@@ -1790,6 +1819,16 @@ impl PillApp {
                     0,
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
                 );
+            }
+        }
+
+        if !self.hidden_for_fullscreen {
+            let max_on_mon = has_maximized_window_on_monitor(self.hwnd);
+            if max_on_mon != self.minimized_for_max {
+                self.minimized_for_max = max_on_mon;
+                if !self.hovered {
+                    let _ = self.update_layout_and_redraw();
+                }
             }
         }
     }}
@@ -2361,6 +2400,10 @@ unsafe extern "system" fn wnd_proc(
                 app.close_timer_active = false;
             }
             if !app.hovered {
+                if app.minimized_for_max && !app.hovering_thin_line {
+                    app.hovering_thin_line = true;
+                    let _ = app.update_layout_and_redraw();
+                }
                 if app.settings.open_mode == OpenMode::Hover && !app.open_timer_active {
                     SetTimer(
                         Some(hwnd),
@@ -2389,6 +2432,12 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSELEAVE => {
             app.tracking_leave = false;
             app.drag_candidate = None;
+            if app.hovering_thin_line {
+                app.hovering_thin_line = false;
+                if !app.hovered && app.minimized_for_max {
+                    let _ = app.update_layout_and_redraw();
+                }
+            }
             if app.open_timer_active {
                 let _ = KillTimer(Some(hwnd), OPEN_DELAY_TIMER_ID);
                 app.open_timer_active = false;
@@ -2571,12 +2620,78 @@ unsafe fn primary_monitor_rect() -> Rect { unsafe {
     }
 }}
 
+unsafe fn has_maximized_window_on_monitor(pill_hwnd: HWND) -> bool { unsafe {
+    struct MaxSearch {
+        pill_hwnd: HWND,
+        pill_mon_isize: isize,
+        found: bool,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows_core::BOOL { unsafe {
+        let state = &mut *(lparam.0 as *mut MaxSearch);
+        if hwnd == state.pill_hwnd
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || !IsZoomed(hwnd).as_bool()
+        {
+            return windows_core::BOOL(1);
+        }
+
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return windows_core::BOOL(1);
+        }
+
+        let mut class_buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut class_buf);
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if is_shell_desktop_class(&class_name) {
+                return windows_core::BOOL(1);
+            }
+        }
+
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.0 as isize == state.pill_mon_isize {
+            state.found = true;
+            return windows_core::BOOL(0);
+        }
+        windows_core::BOOL(1)
+    }}
+
+    let pill_mon = MonitorFromWindow(pill_hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut state = MaxSearch {
+        pill_hwnd,
+        pill_mon_isize: pill_mon.0 as isize,
+        found: false,
+    };
+    let _ = EnumWindows(
+        Some(enum_proc),
+        LPARAM(&mut state as *mut MaxSearch as isize),
+    );
+    state.found
+}}
+
 unsafe fn is_foreground_window_fullscreen(pill_hwnd: HWND) -> bool { unsafe {
     let fg = GetForegroundWindow();
     if fg.0.is_null() || fg == pill_hwnd {
         return false;
     }
     if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+        return false;
+    }
+
+    // A maximised window with a title bar should shrink the pill to a thin line, not hide it.
+    let style = GetWindowLongPtrW(fg, GWL_STYLE);
+    if IsZoomed(fg).as_bool() && (style & WS_CAPTION.0 as isize) == WS_CAPTION.0 as isize {
         return false;
     }
 

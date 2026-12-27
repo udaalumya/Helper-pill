@@ -32,6 +32,9 @@ pub struct PillGeometry {
 const COLLAPSED_WIDTH_DIP: f32 = 148.0;
 const COLLAPSED_HEIGHT_DIP: f32 = 32.0;
 const COLLAPSED_RADIUS_DIP: f32 = 16.0;
+pub const THIN_LINE_WIDTH_DIP: f32 = 116.0;
+pub const THIN_LINE_HEIGHT_DIP: f32 = 6.0;
+pub const THIN_TOP_MARGIN_DIP: f32 = 10.0;
 
 const EXPANDED_WIDTH_DIP: f32 = 360.0;
 const EXPANDED_HEADER_DIP: f32 = 38.0;
@@ -357,6 +360,23 @@ pub fn dip_to_px(dip: f32, dpi: u32) -> i32 {
     (dip * (safe_dpi as f32 / 96.0)).round() as i32
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollapsedMode {
+    Normal,
+    ThinLine,
+}
+
+pub fn resolve_collapsed_mode(
+    has_maximized_on_monitor: bool,
+    pointer_hovering: bool,
+) -> CollapsedMode {
+    if has_maximized_on_monitor && !pointer_hovering {
+        CollapsedMode::ThinLine
+    } else {
+        CollapsedMode::Normal
+    }
+}
+
 /// Computes the top-centre pill geometry for a monitor rect, DPI, tab, item count, and size scale.
 pub fn compute_pill_geometry_scaled(
     monitor: Rect,
@@ -365,6 +385,27 @@ pub fn compute_pill_geometry_scaled(
     tab: PillTab,
     item_count: usize,
     size_scale: f32,
+) -> PillGeometry {
+    compute_pill_geometry_with_mode(
+        monitor,
+        dpi,
+        expanded,
+        tab,
+        item_count,
+        size_scale,
+        CollapsedMode::Normal,
+    )
+}
+
+/// Computes the top-centre pill geometry, including thin-line collapsed mode when a window is maximised.
+pub fn compute_pill_geometry_with_mode(
+    monitor: Rect,
+    dpi: u32,
+    expanded: bool,
+    tab: PillTab,
+    item_count: usize,
+    size_scale: f32,
+    collapsed_mode: CollapsedMode,
 ) -> PillGeometry {
     let (width_dip, height_dip, corner_radius_dip) = if expanded {
         match tab {
@@ -392,6 +433,12 @@ pub fn compute_pill_geometry_scaled(
             PillTab::SlowPc => (EXPANDED_WIDTH_DIP, SLOW_PC_HEIGHT_DIP, EXPANDED_RADIUS_DIP),
             PillTab::Eject => (EXPANDED_WIDTH_DIP, EJECT_HEIGHT_DIP, EXPANDED_RADIUS_DIP),
         }
+    } else if collapsed_mode == CollapsedMode::ThinLine {
+        (
+            THIN_LINE_WIDTH_DIP,
+            THIN_LINE_HEIGHT_DIP,
+            THIN_LINE_HEIGHT_DIP / 2.0,
+        )
     } else {
         (
             COLLAPSED_WIDTH_DIP,
@@ -404,7 +451,12 @@ pub fn compute_pill_geometry_scaled(
     let eff_dpi = (dpi.max(96) as f32 * s).round() as u32;
     let width_px = dip_to_px(width_dip, eff_dpi);
     let height_px = dip_to_px(height_dip, eff_dpi);
-    let top_margin_px = dip_to_px(TOP_MARGIN_DIP, dpi);
+    let margin_dip = if !expanded && collapsed_mode == CollapsedMode::ThinLine {
+        THIN_TOP_MARGIN_DIP
+    } else {
+        TOP_MARGIN_DIP
+    };
+    let top_margin_px = dip_to_px(margin_dip, dpi);
 
     let x = monitor.left + (monitor.width() - width_px) / 2;
     let y = monitor.top + top_margin_px;
@@ -669,6 +721,45 @@ mod tests {
         assert_eq!(expanded150.height_px, dip_to_px(expected_h_dip, 144));
         assert_eq!(expanded150.x, (1920 - 540) / 2);
         assert_eq!(expanded150.y, 15);
+    }
+
+    #[test]
+    fn maximized_window_shrinks_closed_pill_to_thin_line_and_hover_restores() {
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(resolve_collapsed_mode(true, false), CollapsedMode::ThinLine);
+        assert_eq!(resolve_collapsed_mode(true, true), CollapsedMode::Normal);
+        assert_eq!(resolve_collapsed_mode(false, false), CollapsedMode::Normal);
+
+        let thin = compute_pill_geometry_with_mode(
+            monitor,
+            96,
+            false,
+            PillTab::Recent,
+            0,
+            1.0,
+            CollapsedMode::ThinLine,
+        );
+        assert_eq!(thin.width_px, 116);
+        assert_eq!(thin.height_px, 6);
+        assert_eq!(thin.y, 10);
+
+        let normal = compute_pill_geometry_with_mode(
+            monitor,
+            96,
+            false,
+            PillTab::Recent,
+            0,
+            1.0,
+            CollapsedMode::Normal,
+        );
+        assert_eq!(normal.width_px, 148);
+        assert_eq!(normal.height_px, 32);
+        assert_eq!(normal.y, 10);
     }
 
     #[test]
