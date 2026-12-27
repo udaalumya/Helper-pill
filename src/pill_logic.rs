@@ -1,3 +1,5 @@
+use crate::recent_files::format_size;
+
 /// Axis-aligned rectangle in screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -30,6 +32,7 @@ pub struct PillGeometry {
 }
 
 const COLLAPSED_WIDTH_DIP: f32 = 148.0;
+const COLLAPSED_NEWS_WIDTH_DIP: f32 = 180.0;
 const COLLAPSED_HEIGHT_DIP: f32 = 32.0;
 const COLLAPSED_RADIUS_DIP: f32 = 16.0;
 pub const THIN_LINE_WIDTH_DIP: f32 = 116.0;
@@ -360,6 +363,41 @@ pub fn dip_to_px(dip: f32, dpi: u32) -> i32 {
     (dip * (safe_dpi as f32 / 96.0)).round() as i32
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosedPillNews {
+    SafeToUnplug(char),
+    NewDownload(String),
+    SpaceToFree(u64),
+}
+
+pub fn resolve_closed_pill_news(
+    safe_unplug: Option<char>,
+    new_download: Option<&str>,
+    tidy_free_bytes: u64,
+) -> Option<ClosedPillNews> {
+    if let Some(ch) = safe_unplug {
+        return Some(ClosedPillNews::SafeToUnplug(ch));
+    }
+    if let Some(name) = new_download.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ClosedPillNews::NewDownload(name.to_string()));
+    }
+    if tidy_free_bytes > 0 {
+        return Some(ClosedPillNews::SpaceToFree(tidy_free_bytes));
+    }
+    None
+}
+
+pub fn format_closed_pill_label(news: Option<&ClosedPillNews>) -> String {
+    match news {
+        Some(ClosedPillNews::SafeToUnplug(ch)) => format!("Safe to unplug {ch}:"),
+        Some(ClosedPillNews::NewDownload(name)) => format!("New: {name}"),
+        Some(ClosedPillNews::SpaceToFree(bytes)) if *bytes > 0 => {
+            format!("{} to tidy", format_size(*bytes))
+        }
+        _ => "Helper Pill".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollapsedMode {
     Normal,
@@ -407,6 +445,28 @@ pub fn compute_pill_geometry_with_mode(
     size_scale: f32,
     collapsed_mode: CollapsedMode,
 ) -> PillGeometry {
+    compute_pill_geometry_full(
+        monitor,
+        dpi,
+        expanded,
+        tab,
+        item_count,
+        size_scale,
+        collapsed_mode,
+        false,
+    )
+}
+
+pub fn compute_pill_geometry_full(
+    monitor: Rect,
+    dpi: u32,
+    expanded: bool,
+    tab: PillTab,
+    item_count: usize,
+    size_scale: f32,
+    collapsed_mode: CollapsedMode,
+    has_news: bool,
+) -> PillGeometry {
     let (width_dip, height_dip, corner_radius_dip) = if expanded {
         match tab {
             PillTab::Recent => {
@@ -441,7 +501,11 @@ pub fn compute_pill_geometry_with_mode(
         )
     } else {
         (
-            COLLAPSED_WIDTH_DIP,
+            if has_news {
+                COLLAPSED_NEWS_WIDTH_DIP
+            } else {
+                COLLAPSED_WIDTH_DIP
+            },
             COLLAPSED_HEIGHT_DIP,
             COLLAPSED_RADIUS_DIP,
         )
@@ -760,6 +824,33 @@ mod tests {
         assert_eq!(normal.width_px, 148);
         assert_eq!(normal.height_px, 32);
         assert_eq!(normal.y, 10);
+    }
+
+    #[test]
+    fn closed_pill_news_formats_only_when_news_exists() {
+        assert_eq!(format_closed_pill_label(None), "Helper Pill");
+        assert_eq!(
+            resolve_closed_pill_news(None, None, 0),
+            None
+        );
+
+        let dl = resolve_closed_pill_news(None, Some("invoice.pdf"), 500_000);
+        assert_eq!(
+            format_closed_pill_label(dl.as_ref()),
+            "New: invoice.pdf"
+        );
+
+        let eject = resolve_closed_pill_news(Some('M'), Some("invoice.pdf"), 500_000);
+        assert_eq!(
+            format_closed_pill_label(eject.as_ref()),
+            "Safe to unplug M:"
+        );
+
+        let space = resolve_closed_pill_news(None, None, 284 * 1024 * 1024);
+        assert_eq!(
+            format_closed_pill_label(space.as_ref()),
+            "284.0 MB to tidy"
+        );
     }
 
     #[test]

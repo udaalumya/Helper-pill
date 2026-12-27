@@ -87,11 +87,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::eject_check::{has_resolved_file_or_folder, EjectCheckResult, RemovableDrive};
 use crate::pill_logic::{
-    compute_pill_geometry_for_tab, compute_pill_geometry_with_mode,
-    hit_test_eject, hit_test_recent_file_row, hit_test_slow_pc, hit_test_tab_bar,
-    hit_test_tidy_action, hit_test_tidy_row, is_rect_covering_monitor, is_shell_desktop_class,
-    resolve_collapsed_mode, resolve_palette_glass, should_hide_for_fullscreen, CollapsedMode,
-    EjectHit, PillGeometry, PillPalette, PillTab, Rect, Rgba,
+    compute_pill_geometry_for_tab, compute_pill_geometry_full,
+    format_closed_pill_label, hit_test_eject, hit_test_recent_file_row, hit_test_slow_pc,
+    hit_test_tab_bar, hit_test_tidy_action, hit_test_tidy_row, is_rect_covering_monitor,
+    is_shell_desktop_class, resolve_closed_pill_news, resolve_collapsed_mode,
+    resolve_palette_glass, should_hide_for_fullscreen, ClosedPillNews, CollapsedMode, EjectHit,
+    PillGeometry, PillPalette, PillTab, Rect, Rgba,
     SlowPcHit, TidyAction, AMBER_ACCENT_RGB, EJECT_BLOCKER_ROW_HEIGHT_DIP,
     EJECT_DRIVE_ROW_HEIGHT_DIP, eject_layout, MAX_RECENT_FILES, MAX_TIDY_VISIBLE,
     RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP, SLOW_CPU_TOP_DIP, SLOW_MEM_TOP_DIP,
@@ -129,6 +130,7 @@ const FULLSCREEN_TIMER_ID: usize = 1;
 const FILES_DEBOUNCE_TIMER_ID: usize = 2;
 const OPEN_DELAY_TIMER_ID: usize = 3;
 const CLOSE_DELAY_TIMER_ID: usize = 4;
+const NEWS_CLEAR_TIMER_ID: usize = 5;
 const TRAY_ICON_ID: u32 = 1;
 const IDM_QUIT: u32 = 1001;
 const IDM_SETTINGS: u32 = 1002;
@@ -162,6 +164,8 @@ struct PillApp {
     hidden_for_fullscreen: bool,
     minimized_for_max: bool,
     hovering_thin_line: bool,
+    news_safe_unplug: Option<char>,
+    news_new_download: Option<String>,
     geom: PillGeometry,
     known_folders: Vec<(FolderSource, PathBuf)>,
     recent_files: Vec<RecentFile>,
@@ -433,6 +437,8 @@ impl PillApp {
             hidden_for_fullscreen: false,
             minimized_for_max: false,
             hovering_thin_line: false,
+            news_safe_unplug: None,
+            news_new_download: None,
             geom: initial_geom,
             known_folders,
             recent_files,
@@ -475,6 +481,19 @@ impl PillApp {
             win_event_hook,
         })
     }}
+
+    fn current_closed_news(&self) -> Option<ClosedPillNews> {
+        let tidy_free_bytes = if self.tidy_scanned {
+            self.tidy_items.iter().map(|i| i.size_bytes).sum()
+        } else {
+            0
+        };
+        resolve_closed_pill_news(
+            self.news_safe_unplug,
+            self.news_new_download.as_deref(),
+            tidy_free_bytes,
+        )
+    }
 
     fn is_glass_active(&self) -> bool {
         self.backdrop_visual.is_some() && is_windows_transparency_enabled()
@@ -632,7 +651,9 @@ impl PillApp {
                 &dot_brush,
             );
         } else if !self.hovered {
-            let title: Vec<u16> = "Helper Pill".encode_utf16().collect();
+            let news = self.current_closed_news();
+            let label = format_closed_pill_label(news.as_ref());
+            let title: Vec<u16> = label.encode_utf16().collect();
             let title_rect = D2D_RECT_F {
                 left: 30.0,
                 top: 0.0,
@@ -1657,7 +1678,8 @@ impl PillApp {
         };
         let collapsed_mode =
             resolve_collapsed_mode(self.minimized_for_max, self.hovering_thin_line);
-        self.geom = compute_pill_geometry_with_mode(
+        let has_news = self.current_closed_news().is_some();
+        self.geom = compute_pill_geometry_full(
             monitor,
             self.dpi,
             self.hovered,
@@ -1665,6 +1687,7 @@ impl PillApp {
             count,
             self.settings.size.scale(),
             collapsed_mode,
+            has_news,
         );
 
         SetWindowPos(
@@ -1770,10 +1793,23 @@ impl PillApp {
         });
     }
 
-    unsafe fn refresh_recent_files(&mut self) { unsafe {
+    unsafe fn refresh_recent_files(&mut self, from_watcher: bool) { unsafe {
+        let prev_paths: Vec<PathBuf> = self.recent_files.iter().map(|f| f.path.clone()).collect();
         self.recent_files = scan_recent_files(&self.known_folders, MAX_RECENT_FILES);
+        if from_watcher {
+            if let Some(new_dl) = self
+                .recent_files
+                .iter()
+                .find(|f| f.source == FolderSource::Downloads && !prev_paths.contains(&f.path))
+            {
+                self.news_new_download = Some(new_dl.name.clone());
+                SetTimer(Some(self.hwnd), NEWS_CLEAR_TIMER_ID, 10_000, None);
+            }
+        }
         if self.hovered && self.active_tab == PillTab::Recent {
             self.hovered_row = None;
+            let _ = self.update_layout_and_redraw();
+        } else if from_watcher && !self.hovered {
             let _ = self.update_layout_and_redraw();
         }
     }}
@@ -1790,7 +1826,10 @@ impl PillApp {
         if !self.hovered {
             self.hovered = true;
             match self.active_tab {
-                PillTab::Recent => self.refresh_recent_files(),
+                PillTab::Recent => {
+                    self.news_new_download = None;
+                    self.refresh_recent_files(false);
+                }
                 PillTab::TidyUp if !self.tidy_scanned => self.refresh_tidy_up(),
                 PillTab::SlowPc if self.slow_report.is_none() => self.start_slow_pc_scan(),
                 PillTab::Eject => {
@@ -2219,7 +2258,9 @@ unsafe extern "system" fn wnd_proc(
                         app.hovered_row = None;
                         app.drag_candidate = None;
                         app.pending_close = None;
-                        if tab == PillTab::TidyUp && !app.tidy_scanned {
+                        if tab == PillTab::Recent {
+                            app.news_new_download = None;
+                        } else if tab == PillTab::TidyUp && !app.tidy_scanned {
                             app.refresh_tidy_up();
                         } else if tab == PillTab::SlowPc && app.slow_report.is_none() {
                             app.start_slow_pc_scan();
@@ -2625,7 +2666,14 @@ unsafe extern "system" fn wnd_proc(
                 app.check_fullscreen();
             } else if wparam.0 == FILES_DEBOUNCE_TIMER_ID {
                 let _ = KillTimer(Some(hwnd), FILES_DEBOUNCE_TIMER_ID);
-                app.refresh_recent_files();
+                app.refresh_recent_files(true);
+            } else if wparam.0 == NEWS_CLEAR_TIMER_ID {
+                let _ = KillTimer(Some(hwnd), NEWS_CLEAR_TIMER_ID);
+                app.news_safe_unplug = None;
+                app.news_new_download = None;
+                if !app.hovered {
+                    let _ = app.update_layout_and_redraw();
+                }
             } else if wparam.0 == OPEN_DELAY_TIMER_ID {
                 let _ = KillTimer(Some(hwnd), OPEN_DELAY_TIMER_ID);
                 app.open_timer_active = false;
@@ -2685,12 +2733,16 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(res) = rx.try_recv() {
                     if res.ejected {
                         app.eject_drives = list_removable_drives();
+                        app.news_safe_unplug = Some(res.drive_letter);
+                        SetTimer(Some(hwnd), NEWS_CLEAR_TIMER_ID, 10_000, None);
                     }
                     app.eject_result = Some(res);
                 }
             }
             if app.hovered && app.active_tab == PillTab::Eject {
                 let _ = app.draw();
+            } else if !app.hovered {
+                let _ = app.update_layout_and_redraw();
             }
             LRESULT(0)
         }
@@ -2715,8 +2767,11 @@ unsafe extern "system" fn wnd_proc(
 
         WM_DEVICECHANGE => {
             app.eject_drives = list_removable_drives();
+            app.news_safe_unplug = None;
             if app.hovered && app.active_tab == PillTab::Eject {
                 let _ = app.draw();
+            } else if !app.hovered {
+                let _ = app.update_layout_and_redraw();
             }
             LRESULT(0)
         }
