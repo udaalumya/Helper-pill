@@ -17,8 +17,8 @@ use windows::Win32::Foundation::{
     LPARAM, MAX_PATH, S_OK, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
 use windows::Win32::System::EventLog::{
@@ -26,7 +26,9 @@ use windows::Win32::System::EventLog::{
     EvtRenderEventXml, EVT_HANDLE,
 };
 use windows::Win32::System::Ioctl::{
-    GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
+    PropertyStandardQuery, StorageDeviceProperty, GUID_DEVINTERFACE_DISK,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR,
+    STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
 };
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
@@ -53,8 +55,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::eject_check::{
-    build_eject_summary, is_clean_eject_result, make_blocker, matches_eject_attempt,
-    parse_kernel_pnp_225_event, EjectBlocker, EjectCheckResult, RemovableDrive,
+    build_eject_summary, is_clean_eject_result, is_ejectable_bus_and_media, make_blocker,
+    matches_eject_attempt, parse_kernel_pnp_225_event, EjectBlocker, EjectCheckResult,
+    RemovableDrive,
 };
 use crate::recent_files::FolderSource;
 
@@ -242,8 +245,6 @@ pub fn close_app_gracefully(pids: &[u32]) -> usize {
     target.posted
 }
 
-const DRIVE_REMOVABLE: u32 = 2;
-
 fn to_wide_null(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
         .encode_wide()
@@ -252,6 +253,8 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 /// Lists currently attached removable (USB) drives.
+/// Lists mounted external/removable drives (e.g. USB drives and card readers with media)
+/// based on storage bus type and volume presence, excluding internal drives and empty slots.
 pub fn list_removable_drives() -> Vec<RemovableDrive> {
     unsafe {
         let mut buf = vec![0u16; 256];
@@ -266,12 +269,21 @@ pub fn list_removable_drives() -> Vec<RemovableDrive> {
                 if i > start {
                     let s = String::from_utf16_lossy(&buf[start..i]);
                     let w = to_wide_null(&s);
-                    if GetDriveTypeW(PCWSTR(w.as_ptr())) == DRIVE_REMOVABLE {
-                        if let Some(ch) = s.chars().next() {
-                            drives.push(RemovableDrive {
-                                letter: ch,
-                                label: format!("USB Drive ({ch}:)"),
-                            });
+                    let drive_type = GetDriveTypeW(PCWSTR(w.as_ptr()));
+                    if let Some(ch) = s.chars().next() {
+                        if let Some(bus_type) = get_storage_bus_type(&format!(r"\\.\{ch}:")) {
+                            let vol_name = get_mounted_volume_label(&w);
+                            if is_ejectable_bus_and_media(
+                                drive_type,
+                                bus_type,
+                                vol_name.is_some(),
+                            ) {
+                                let label = match vol_name {
+                                    Some(name) if !name.is_empty() => format!("{name} ({ch}:)"),
+                                    _ => format!("USB Drive ({ch}:)"),
+                                };
+                                drives.push(RemovableDrive { letter: ch, label });
+                            }
                         }
                     }
                 }
@@ -279,6 +291,65 @@ pub fn list_removable_drives() -> Vec<RemovableDrive> {
             }
         }
         drives
+    }
+}
+
+fn get_mounted_volume_label(root_wide: &[u16]) -> Option<String> {
+    unsafe {
+        let mut name_buf = [0u16; MAX_PATH as usize];
+        let ok = GetVolumeInformationW(
+            PCWSTR(root_wide.as_ptr()),
+            Some(&mut name_buf),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_ok();
+        if !ok {
+            return None;
+        }
+        let len = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
+        Some(String::from_utf16_lossy(&name_buf[..len]))
+    }
+}
+
+fn get_storage_bus_type(device_path: &str) -> Option<i32> {
+    unsafe {
+        let wide = to_wide_null(device_path);
+        let handle = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()?;
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut desc_buf = [0u8; 512];
+        let mut bytes_returned = 0u32;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&query as *const _ as *const c_void),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(desc_buf.as_mut_ptr() as *mut c_void),
+            desc_buf.len() as u32,
+            Some(&mut bytes_returned),
+            None,
+        );
+        let _ = CloseHandle(handle);
+        if ok.is_err() || (bytes_returned as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+            return None;
+        }
+        let desc = &*(desc_buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR);
+        Some(desc.BusType.0)
     }
 }
 
@@ -823,5 +894,15 @@ mod tests {
         drop(guard);
         let guard2 = acquire_named_single_instance(PCWSTR(w_name.as_ptr()));
         assert!(guard2.is_some());
+    }
+
+    #[test]
+    fn list_removable_drives_runs_without_error() {
+        let drives = list_removable_drives();
+        println!("LIVE_DETECTED_DRIVES={drives:?}");
+        for d in &drives {
+            assert!(d.letter.is_ascii_alphabetic());
+            assert!(!d.label.is_empty());
+        }
     }
 }

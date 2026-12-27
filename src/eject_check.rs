@@ -171,6 +171,27 @@ pub fn make_blocker(raw_name: &str, pid: Option<u32>, detail: &str) -> EjectBloc
     }
 }
 
+pub fn is_ejectable_bus_and_media(
+    drive_type: u32,
+    bus_type: i32,
+    has_mounted_volume: bool,
+) -> bool {
+    const DRIVE_REMOVABLE_VAL: u32 = 2;
+    const DRIVE_FIXED_VAL: u32 = 3;
+    const BUS_1394: i32 = 4;
+    const BUS_USB: i32 = 7;
+    const BUS_SD: i32 = 12;
+    const BUS_MMC: i32 = 13;
+
+    if !has_mounted_volume {
+        return false;
+    }
+    if drive_type != DRIVE_REMOVABLE_VAL && drive_type != DRIVE_FIXED_VAL {
+        return false;
+    }
+    matches!(bus_type, BUS_USB | BUS_SD | BUS_MMC | BUS_1394)
+}
+
 pub fn build_eject_summary(
     drive_letter: char,
     ejected: bool,
@@ -251,5 +272,20 @@ mod tests {
         // When unsure/not cleanly ejected, summary must never say safe to unplug.
         let msg = build_eject_summary('E', false, &[]);
         assert!(!msg.to_lowercase().contains("safely"));
+    }
+
+    #[test]
+    fn filters_drives_by_connection_type_and_mounted_media() {
+        // Camera card (removable + USB + media present) -> shown
+        assert!(is_ejectable_bus_and_media(2, 7, true));
+        // External USB HDD/SSD (fixed + USB + media present) -> shown
+        assert!(is_ejectable_bus_and_media(3, 7, true));
+        // Built-in SD/MMC card reader with card -> shown
+        assert!(is_ejectable_bus_and_media(2, 12, true));
+        // Internal SATA / NVMe drives -> hidden
+        assert!(!is_ejectable_bus_and_media(3, 11, true));
+        assert!(!is_ejectable_bus_and_media(3, 17, true));
+        // Empty USB card reader slots -> hidden
+        assert!(!is_ejectable_bus_and_media(2, 7, false));
     }
 }
