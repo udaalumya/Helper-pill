@@ -24,8 +24,16 @@ pub struct EjectCheckResult {
     pub blockers: Vec<EjectBlocker>,
 }
 
-/// Extracts `(Option<pid>, process_name)` from a Kernel-PnP Event 225 XML string.
-pub fn parse_kernel_pnp_225_xml(xml: &str) -> Option<(Option<u32>, String)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelPnp225Event {
+    pub pid: Option<u32>,
+    pub process_name: String,
+    pub device_instance: Option<String>,
+    pub system_time: Option<String>,
+}
+
+/// Extracts structured fields from a Kernel-PnP Event 225 XML string.
+pub fn parse_kernel_pnp_225_event(xml: &str) -> Option<KernelPnp225Event> {
     let pid = extract_xml_data(xml, "ProcessId").and_then(|s| s.trim().parse::<u32>().ok());
     let proc_path = extract_xml_data(xml, "ProcessName")?;
     let trimmed = proc_path.trim();
@@ -36,7 +44,109 @@ pub fn parse_kernel_pnp_225_xml(xml: &str) -> Option<(Option<u32>, String)> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(trimmed);
-    Some((pid, file_name.to_string()))
+    let device_instance = extract_xml_data(xml, "DeviceInstance")
+        .map(|s| s.trim().replace("&amp;", "&"))
+        .filter(|s| !s.is_empty());
+    let system_time = extract_xml_attr(xml, "TimeCreated", "SystemTime")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Some(KernelPnp225Event {
+        pid,
+        process_name: file_name.to_string(),
+        device_instance,
+        system_time,
+    })
+}
+
+/// Returns `true` only if `event` occurred at or after `attempt_start_utc` and
+/// its `DeviceInstance` matches one of `target_instance_ids` (case-insensitive).
+pub fn matches_eject_attempt(
+    event: &KernelPnp225Event,
+    target_instance_ids: &[String],
+    attempt_start_utc: &str,
+) -> bool {
+    if target_instance_ids.is_empty() {
+        return false;
+    }
+    let Some(dev) = event.device_instance.as_deref() else {
+        return false;
+    };
+    if !target_instance_ids
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(dev))
+    {
+        return false;
+    }
+    let Some(ev_time) = event.system_time.as_deref().and_then(parse_utc_timestamp) else {
+        return false;
+    };
+    let Some(start_time) = parse_utc_timestamp(attempt_start_utc) else {
+        return false;
+    };
+    ev_time >= start_time
+}
+
+/// Eject is only considered safe when `CM_Request_Device_EjectW` returns `CR_SUCCESS`
+/// with no veto type (`PNP_VetoTypeUnknown` == 0) and an empty veto name.
+pub fn is_clean_eject_result(
+    cr_is_success: bool,
+    veto_type_raw: i32,
+    veto_name_empty: bool,
+) -> bool {
+    cr_is_success && veto_type_raw == 0 && veto_name_empty
+}
+
+fn parse_utc_timestamp(s: &str) -> Option<(u32, u32, u32, u32, u32, u32, u32)> {
+    // Expected: YYYY-MM-DDTHH:MM:SS[.fffffff]Z
+    let s = s.trim().strip_suffix('Z')?;
+    let (date_part, time_part) = s.split_once('T')?;
+    let mut dp = date_part.split('-');
+    let year: u32 = dp.next()?.parse().ok()?;
+    let month: u32 = dp.next()?.parse().ok()?;
+    let day: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() {
+        return None;
+    }
+    let (hms, frac) = match time_part.split_once('.') {
+        Some((h, f)) => (h, f),
+        None => (time_part, ""),
+    };
+    let mut tp = hms.split(':');
+    let hour: u32 = tp.next()?.parse().ok()?;
+    let min: u32 = tp.next()?.parse().ok()?;
+    let sec: u32 = tp.next()?.parse().ok()?;
+    if tp.next().is_some() {
+        return None;
+    }
+    let mut subsec = 0u32;
+    let mut mult = 1_000_000u32;
+    for b in frac.bytes().take(7) {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        subsec += ((b - b'0') as u32) * mult;
+        mult /= 10;
+    }
+    Some((year, month, day, hour, min, sec, subsec))
+}
+
+fn extract_xml_attr<'a>(xml: &'a str, tag: &str, attr: &str) -> Option<&'a str> {
+    let tag_open = format!("<{tag}");
+    let tag_start = xml.find(&tag_open)?;
+    let rest = &xml[tag_start + tag_open.len()..];
+    let tag_end = rest.find('>')?;
+    let attrs = &rest[..tag_end];
+    for quote in ['\'', '"'] {
+        let pat = format!("{attr}={quote}");
+        if let Some(pos) = attrs.find(&pat) {
+            let val_start = pos + pat.len();
+            if let Some(end) = attrs[val_start..].find(quote) {
+                return Some(&attrs[val_start..val_start + end]);
+            }
+        }
+    }
+    None
 }
 
 fn extract_xml_data<'a>(xml: &'a str, name_attr: &str) -> Option<&'a str> {
@@ -82,9 +192,9 @@ mod tests {
     #[test]
     fn parses_kernel_pnp_225_xml() {
         let xml = r#"<Event><EventData><Data Name='ProcessId'>4128</Data><Data Name='ProcessName'>\Device\HarddiskVolume3\Windows\System32\notepad.exe</Data></EventData></Event>"#;
-        let parsed = parse_kernel_pnp_225_xml(xml).unwrap();
-        assert_eq!(parsed.0, Some(4128));
-        assert_eq!(parsed.1, "notepad.exe");
+        let parsed = parse_kernel_pnp_225_event(xml).unwrap();
+        assert_eq!(parsed.pid, Some(4128));
+        assert_eq!(parsed.process_name, "notepad.exe");
     }
 
     #[test]
@@ -100,5 +210,46 @@ mod tests {
         let b = vec![make_blocker("notepad.exe", Some(1234), "Open file")];
         assert!(!b[0].is_system);
         assert_eq!(build_eject_summary('F', false, &b), "F: may be in use by:");
+    }
+
+    #[test]
+    fn kernel_pnp_225_only_matches_current_attempt_and_selected_device() {
+        let xml = r#"<Event><System><TimeCreated SystemTime='2026-12-27T11:45:12.5000000Z'/></System><EventData><Data Name='ProcessId'>4128</Data><Data Name='ProcessName'>\Device\HarddiskVolume3\Windows\System32\notepad.exe</Data><Data Name='DeviceInstance'>USBSTOR\DISK&amp;VEN_SANDISK\1234&amp;0</Data></EventData></Event>"#;
+        let ev = parse_kernel_pnp_225_event(xml).unwrap();
+        let targets = vec![r"USBSTOR\DISK&VEN_SANDISK\1234&0".to_string()];
+
+        // Matches when timestamp >= attempt start and device matches (case-insensitive)
+        assert!(matches_eject_attempt(&ev, &targets, "2026-12-27T11:45:12.0Z"));
+
+        // Rejects stale event from before the current attempt
+        assert!(!matches_eject_attempt(
+            &ev,
+            &targets,
+            "2026-12-27T11:45:13.0000000Z"
+        ));
+
+        // Rejects event for a different device
+        let other = vec![r"USBSTOR\DISK&amp;VEN_KINGSTON\9999&amp;0".to_string()];
+        assert!(!matches_eject_attempt(&ev, &other, "2026-12-27T11:45:10.0Z"));
+
+        // Rejects event when device instance is missing
+        let mut no_dev = ev.clone();
+        no_dev.device_instance = None;
+        assert!(!matches_eject_attempt(
+            &no_dev,
+            &targets,
+            "2026-12-27T11:45:10.0Z"
+        ));
+    }
+
+    #[test]
+    fn eject_success_requires_cr_success_and_no_veto() {
+        assert!(is_clean_eject_result(true, 0, true));
+        assert!(!is_clean_eject_result(false, 0, true));
+        assert!(!is_clean_eject_result(true, 6, true));
+        assert!(!is_clean_eject_result(true, 0, false));
+        // When unsure/not cleanly ejected, summary must never say safe to unplug.
+        let msg = build_eject_summary('E', false, &[]);
+        assert!(!msg.to_lowercase().contains("safely"));
     }
 }

@@ -36,6 +36,26 @@ pub struct MoveBatch {
     pub moves: Vec<MovedFile>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedFileOp {
+    pub path: PathBuf,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MoveOutcome {
+    pub batch: MoveBatch,
+    pub failures: Vec<FailedFileOp>,
+    pub log_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UndoOutcome {
+    pub restored: Vec<PathBuf>,
+    pub remaining: MoveBatch,
+    pub failures: Vec<FailedFileOp>,
+}
+
 struct ScannedFile {
     path: PathBuf,
     name: String,
@@ -198,56 +218,112 @@ pub fn unique_dest_path(dest_dir: &Path, file_name: &str) -> PathBuf {
 
 /// Moves `paths` into `downloads_dir\To review` without overwriting existing files,
 /// and appends each move to `downloads_dir\To review\move-log.txt`.
-pub fn move_to_review(downloads_dir: &Path, paths: &[PathBuf]) -> io::Result<MoveBatch> {
+/// Keeps a record of every file actually moved even if a later move or log write fails.
+pub fn move_to_review(downloads_dir: &Path, paths: &[PathBuf]) -> MoveOutcome {
     let review_dir = downloads_dir.join(REVIEW_FOLDER_NAME);
-    fs::create_dir_all(&review_dir)?;
+    let mut outcome = MoveOutcome::default();
 
-    let mut batch = MoveBatch::default();
+    if let Err(e) = fs::create_dir_all(&review_dir) {
+        let msg = e.to_string();
+        for src in paths {
+            outcome.failures.push(FailedFileOp {
+                path: src.clone(),
+                error: msg.clone(),
+            });
+        }
+        return outcome;
+    }
+
     for src in paths {
         if !src.is_file() {
+            outcome.failures.push(FailedFileOp {
+                path: src.clone(),
+                error: "file not found".to_string(),
+            });
             continue;
         }
         let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
+            outcome.failures.push(FailedFileOp {
+                path: src.clone(),
+                error: "invalid file name".to_string(),
+            });
             continue;
         };
         let dest = unique_dest_path(&review_dir, file_name);
-        move_file_no_overwrite(src, &dest)?;
-        append_move_log(&review_dir, "MOVE", src, &dest)?;
-        batch.moves.push(MovedFile {
-            from: src.clone(),
-            to: dest,
-        });
+        match move_file_no_overwrite(src, &dest) {
+            Ok(()) => {
+                outcome.batch.moves.push(MovedFile {
+                    from: src.clone(),
+                    to: dest.clone(),
+                });
+                if let Err(e) = append_move_log(&review_dir, "MOVE", src, &dest) {
+                    outcome.log_error.get_or_insert_with(|| e.to_string());
+                }
+            }
+            Err(e) => {
+                outcome.failures.push(FailedFileOp {
+                    path: src.clone(),
+                    error: e.to_string(),
+                });
+            }
+        }
     }
 
-    Ok(batch)
+    outcome
 }
 
 /// Restores every file in `batch` back to its original location without overwriting
 /// if a file with the same name now exists there.
-pub fn undo_move_batch(downloads_dir: &Path, batch: &MoveBatch) -> io::Result<Vec<PathBuf>> {
+/// Keeps any un-restored entries (including missing files) in `remaining` for retry.
+pub fn undo_move_batch(downloads_dir: &Path, batch: &MoveBatch) -> UndoOutcome {
     let review_dir = downloads_dir.join(REVIEW_FOLDER_NAME);
-    let mut restored = Vec::new();
+    let mut outcome = UndoOutcome::default();
+    let mut remaining_rev = Vec::new();
 
     for moved in batch.moves.iter().rev() {
         if !moved.to.is_file() {
+            outcome.failures.push(FailedFileOp {
+                path: moved.to.clone(),
+                error: "file missing from To review".to_string(),
+            });
+            remaining_rev.push(moved.clone());
             continue;
         }
         let target_dir = moved.from.parent().unwrap_or(downloads_dir);
-        fs::create_dir_all(target_dir)?;
+        if let Err(e) = fs::create_dir_all(target_dir) {
+            outcome.failures.push(FailedFileOp {
+                path: moved.to.clone(),
+                error: e.to_string(),
+            });
+            remaining_rev.push(moved.clone());
+            continue;
+        }
         let file_name = moved
             .from
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("restored");
         let dest = unique_dest_path(target_dir, file_name);
-        move_file_no_overwrite(&moved.to, &dest)?;
-        if review_dir.is_dir() {
-            let _ = append_move_log(&review_dir, "UNDO", &moved.to, &dest);
+        match move_file_no_overwrite(&moved.to, &dest) {
+            Ok(()) => {
+                if review_dir.is_dir() {
+                    let _ = append_move_log(&review_dir, "UNDO", &moved.to, &dest);
+                }
+                outcome.restored.push(dest);
+            }
+            Err(e) => {
+                outcome.failures.push(FailedFileOp {
+                    path: moved.to.clone(),
+                    error: e.to_string(),
+                });
+                remaining_rev.push(moved.clone());
+            }
         }
-        restored.push(dest);
     }
 
-    Ok(restored)
+    remaining_rev.reverse();
+    outcome.remaining.moves = remaining_rev;
+    outcome
 }
 
 fn move_file_no_overwrite(src: &Path, dest: &Path) -> io::Result<()> {
@@ -374,7 +450,10 @@ mod tests {
         fs::write(&src1, b"moved-installer").unwrap();
         fs::write(&src2, b"moved-zip").unwrap();
 
-        let batch = move_to_review(&dir, &[src1.clone(), src2.clone()]).unwrap();
+        let move_res = move_to_review(&dir, &[src1.clone(), src2.clone()]);
+        assert!(move_res.failures.is_empty());
+        assert!(move_res.log_error.is_none());
+        let batch = move_res.batch;
         assert_eq!(batch.moves.len(), 2);
         assert!(!src1.exists());
         assert!(!src2.exists());
@@ -396,8 +475,10 @@ mod tests {
         // Create a clash at original src1 before undo -> undo must not overwrite it!
         fs::write(&src1, b"new-download-same-name").unwrap();
 
-        let restored = undo_move_batch(&dir, &batch).unwrap();
-        assert_eq!(restored.len(), 2);
+        let undo_res = undo_move_batch(&dir, &batch);
+        assert!(undo_res.failures.is_empty());
+        assert!(undo_res.remaining.moves.is_empty());
+        assert_eq!(undo_res.restored.len(), 2);
         assert_eq!(fs::read(&src1).unwrap(), b"new-download-same-name");
         assert_eq!(
             fs::read(dir.join("setup (1).exe")).unwrap(),
@@ -406,6 +487,99 @@ mod tests {
         assert_eq!(fs::read(&src2).unwrap(), b"moved-zip");
         assert!(!review.join("setup (1).exe").exists());
         assert!(!review.join("dup.zip").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_move_keeps_moved_files_for_undo_and_reports_failures() {
+        let dir = temp_test_dir("partial_move");
+        fs::create_dir_all(&dir).unwrap();
+
+        let ok1 = dir.join("first.exe");
+        let missing = dir.join("missing.exe");
+        let ok2 = dir.join("third.msi");
+        fs::write(&ok1, b"one").unwrap();
+        fs::write(&ok2, b"three").unwrap();
+
+        let move_res = move_to_review(&dir, &[ok1.clone(), missing.clone(), ok2.clone()]);
+        assert_eq!(move_res.batch.moves.len(), 2);
+        assert_eq!(move_res.failures.len(), 1);
+        assert_eq!(move_res.failures[0].path, missing);
+        assert!(!ok1.exists());
+        assert!(!ok2.exists());
+
+        // Partial move must still be undoable!
+        let undo_res = undo_move_batch(&dir, &move_res.batch);
+        assert!(undo_res.failures.is_empty());
+        assert!(undo_res.remaining.moves.is_empty());
+        assert_eq!(undo_res.restored.len(), 2);
+        assert_eq!(fs::read(&ok1).unwrap(), b"one");
+        assert_eq!(fs::read(&ok2).unwrap(), b"three");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_write_failure_does_not_lose_moved_files_for_undo() {
+        let dir = temp_test_dir("log_fail");
+        let review = dir.join(REVIEW_FOLDER_NAME);
+        fs::create_dir_all(&review).unwrap();
+        // Make move-log.txt a directory so OpenOptions fails to write the log.
+        fs::create_dir_all(review.join(LOG_FILE_NAME)).unwrap();
+
+        let src = dir.join("installer.exe");
+        fs::write(&src, b"payload").unwrap();
+
+        let move_res = move_to_review(&dir, &[src.clone()]);
+        assert!(move_res.failures.is_empty());
+        assert!(move_res.log_error.is_some());
+        assert_eq!(move_res.batch.moves.len(), 1);
+        assert!(!src.exists());
+        assert!(review.join("installer.exe").is_file());
+
+        // Undo must still restore the moved file despite the earlier log failure.
+        let undo_res = undo_move_batch(&dir, &move_res.batch);
+        assert!(undo_res.failures.is_empty());
+        assert!(undo_res.remaining.moves.is_empty());
+        assert_eq!(fs::read(&src).unwrap(), b"payload");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_keeps_unrestored_entries_for_retry_and_reports_errors() {
+        let dir = temp_test_dir("undo_retry");
+        fs::create_dir_all(&dir).unwrap();
+
+        let f1 = dir.join("a.exe");
+        let f2 = dir.join("b.exe");
+        fs::write(&f1, b"alpha").unwrap();
+        fs::write(&f2, b"beta").unwrap();
+
+        let move_res = move_to_review(&dir, &[f1.clone(), f2.clone()]);
+        assert_eq!(move_res.batch.moves.len(), 2);
+
+        // Remove f1 from To review temporarily so first undo fails for f1, succeeds for f2.
+        let f1_in_review = move_res.batch.moves[0].to.clone();
+        let backup = dir.join("temp_backup_a.exe");
+        fs::rename(&f1_in_review, &backup).unwrap();
+
+        let undo1 = undo_move_batch(&dir, &move_res.batch);
+        assert_eq!(undo1.restored.len(), 1);
+        assert_eq!(fs::read(&f2).unwrap(), b"beta");
+        assert_eq!(undo1.failures.len(), 1);
+        assert_eq!(undo1.failures[0].path, f1_in_review);
+        assert_eq!(undo1.remaining.moves.len(), 1);
+        assert_eq!(undo1.remaining.moves[0].from, f1);
+
+        // Put the missing file back and retry using remaining.
+        fs::rename(&backup, &f1_in_review).unwrap();
+        let undo2 = undo_move_batch(&dir, &undo1.remaining);
+        assert!(undo2.failures.is_empty());
+        assert!(undo2.remaining.moves.is_empty());
+        assert_eq!(undo2.restored.len(), 1);
+        assert_eq!(fs::read(&f1).unwrap(), b"alpha");
 
         let _ = fs::remove_dir_all(&dir);
     }

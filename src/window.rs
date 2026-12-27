@@ -2013,37 +2013,94 @@ unsafe extern "system" fn wnd_proc(
                                         .collect();
                                     if !paths.is_empty() {
                                         if let Some(dl) = app.downloads_dir().cloned() {
-                                            if let Ok(batch) = move_to_review(&dl, &paths) {
-                                                let n = batch.moves.len();
-                                                app.last_move_batch = Some(batch);
-                                                app.tidy_status = Some(format!(
-                                                    "Moved {n} file(s) to Downloads\\To review"
-                                                ));
-                                                app.refresh_tidy_up();
-                                                app.recent_files = scan_recent_files(
-                                                    &app.known_folders,
-                                                    MAX_RECENT_FILES,
-                                                );
-                                                let _ = app.update_layout_and_redraw();
+                                            let res = move_to_review(&dl, &paths);
+                                            let moved = res.batch.moves.len();
+                                            if moved > 0 {
+                                                app.last_move_batch = Some(res.batch);
                                             }
+                                            let failed_names: Vec<String> = res
+                                                .failures
+                                                .iter()
+                                                .map(|f| {
+                                                    let name = f
+                                                        .path
+                                                        .file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("file");
+                                                    format!("{name} ({})", f.error)
+                                                })
+                                                .collect();
+                                            let mut status = if failed_names.is_empty() {
+                                                format!(
+                                                    "Moved {moved} file(s) to Downloads\\To review"
+                                                )
+                                            } else if moved > 0 {
+                                                format!(
+                                                    "Moved {moved}; failed: {}",
+                                                    failed_names.join(", ")
+                                                )
+                                            } else {
+                                                format!("Move failed: {}", failed_names.join(", "))
+                                            };
+                                            if res.log_error.is_some() {
+                                                status.push_str(" (log write failed)");
+                                            }
+                                            app.tidy_status = Some(status);
+                                            app.refresh_tidy_up();
+                                            app.recent_files = scan_recent_files(
+                                                &app.known_folders,
+                                                MAX_RECENT_FILES,
+                                            );
+                                            let _ = app.update_layout_and_redraw();
                                         }
                                     }
                                 }
                                 TidyAction::Undo => {
                                     if let Some(batch) = app.last_move_batch.take() {
                                         if let Some(dl) = app.downloads_dir().cloned() {
-                                            if let Ok(restored) = undo_move_batch(&dl, &batch) {
-                                                let n = restored.len();
-                                                app.tidy_status = Some(format!(
-                                                    "Restored {n} file(s) from To review"
-                                                ));
-                                                app.refresh_tidy_up();
-                                                app.recent_files = scan_recent_files(
-                                                    &app.known_folders,
-                                                    MAX_RECENT_FILES,
-                                                );
-                                                let _ = app.update_layout_and_redraw();
+                                            let res = undo_move_batch(&dl, &batch);
+                                            let restored_count = res.restored.len();
+                                            if !res.remaining.moves.is_empty() {
+                                                app.last_move_batch = Some(res.remaining);
                                             }
+                                            let status = if res.failures.is_empty() {
+                                                format!(
+                                                    "Restored {restored_count} file(s) from To review"
+                                                )
+                                            } else {
+                                                let err_list: Vec<String> = res
+                                                    .failures
+                                                    .iter()
+                                                    .map(|f| {
+                                                        let name = f
+                                                            .path
+                                                            .file_name()
+                                                            .and_then(|n| n.to_str())
+                                                            .unwrap_or("file");
+                                                        format!("{name}: {}", f.error)
+                                                    })
+                                                    .collect();
+                                                if restored_count > 0 {
+                                                    format!(
+                                                        "Restored {restored_count}; retry needed: {}",
+                                                        err_list.join(", ")
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Undo failed: {}",
+                                                        err_list.join(", ")
+                                                    )
+                                                }
+                                            };
+                                            app.tidy_status = Some(status);
+                                            app.refresh_tidy_up();
+                                            app.recent_files = scan_recent_files(
+                                                &app.known_folders,
+                                                MAX_RECENT_FILES,
+                                            );
+                                            let _ = app.update_layout_and_redraw();
+                                        } else {
+                                            app.last_move_batch = Some(batch);
                                         }
                                     }
                                 }

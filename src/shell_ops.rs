@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use windows::core::{implement, w, BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW,
+    CM_Get_Device_IDW, CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW,
     CM_Get_Device_Interface_PropertyW, CM_Get_Parent, CM_Locate_DevNodeW, CM_Request_Device_EjectW,
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS, PNP_VETO_TYPE,
 };
@@ -51,8 +51,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::eject_check::{
-    build_eject_summary, make_blocker, parse_kernel_pnp_225_xml, EjectBlocker, EjectCheckResult,
-    RemovableDrive,
+    build_eject_summary, is_clean_eject_result, make_blocker, matches_eject_attempt,
+    parse_kernel_pnp_225_event, EjectBlocker, EjectCheckResult, RemovableDrive,
 };
 use crate::recent_files::FolderSource;
 
@@ -287,9 +287,11 @@ pub fn check_and_try_eject(drive_letter: char, try_eject: bool) -> EjectCheckRes
     let mut ejected = false;
 
     if try_eject {
-        ejected = request_cm_eject(drive_letter);
+        let attempt_start_utc = current_utc_iso8601();
+        let (clean_eject, target_instance_ids) = request_cm_eject(drive_letter);
+        ejected = clean_eject;
         if !ejected {
-            for b in query_recent_kernel_pnp_blockers() {
+            for b in query_recent_kernel_pnp_blockers(&target_instance_ids, &attempt_start_utc) {
                 if !blockers
                     .iter()
                     .any(|existing| existing.pid == b.pid && existing.app_name == b.app_name)
@@ -427,9 +429,47 @@ fn get_device_number(device_path: &str) -> Option<u32> {
     }
 }
 
-fn request_cm_eject(drive_letter: char) -> bool {
+fn current_utc_iso8601() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let subsec_100ns = dur.subsec_nanos() / 100;
+    let days = (total_secs / 86_400) as i64;
+    let rem = total_secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{subsec_100ns:07}Z")
+}
+
+fn get_devnode_instance_id(devinst: u32) -> Option<String> {
+    unsafe {
+        let mut buf = [0u16; MAX_PATH as usize];
+        if CM_Get_Device_IDW(devinst, &mut buf, 0) != CR_SUCCESS {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..len]);
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+fn request_cm_eject(drive_letter: char) -> (bool, Vec<String>) {
     let Some(target_num) = get_device_number(&format!(r"\\.\{drive_letter}:")) else {
-        return false;
+        return (false, Vec::new());
     };
     unsafe {
         let mut list_len = 0u32;
@@ -441,7 +481,7 @@ fn request_cm_eject(drive_letter: char) -> bool {
         ) != CR_SUCCESS
             || list_len == 0
         {
-            return false;
+            return (false, Vec::new());
         }
         let mut buf = vec![0u16; list_len as usize];
         if CM_Get_Device_Interface_ListW(
@@ -451,7 +491,7 @@ fn request_cm_eject(drive_letter: char) -> bool {
             CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
         ) != CR_SUCCESS
         {
-            return false;
+            return (false, Vec::new());
         }
         let mut start = 0;
         for i in 0..buf.len() {
@@ -462,6 +502,7 @@ fn request_cm_eject(drive_letter: char) -> bool {
                 let iface = String::from_utf16_lossy(&buf[start..i]);
                 if get_device_number(&iface) == Some(target_num) {
                     if let Some(instance_id) = get_interface_instance_id(&iface) {
+                        let mut target_ids = vec![instance_id.clone()];
                         let w_id = to_wide_null(&instance_id);
                         let mut disk_devinst = 0u32;
                         if CM_Locate_DevNodeW(
@@ -475,6 +516,9 @@ fn request_cm_eject(drive_letter: char) -> bool {
                                 if CM_Get_Parent(&mut parent_devinst, disk_devinst, 0)
                                     == CR_SUCCESS
                                 {
+                                    if let Some(pid_str) = get_devnode_instance_id(parent_devinst) {
+                                        target_ids.push(pid_str);
+                                    }
                                     parent_devinst
                                 } else {
                                     disk_devinst
@@ -487,15 +531,21 @@ fn request_cm_eject(drive_letter: char) -> bool {
                                 Some(&mut veto_name),
                                 0,
                             );
-                            return cr == CR_SUCCESS;
+                            let clean = is_clean_eject_result(
+                                cr == CR_SUCCESS,
+                                veto_type.0,
+                                veto_name[0] == 0,
+                            );
+                            return (clean, target_ids);
                         }
+                        return (false, target_ids);
                     }
                     break;
                 }
                 start = i + 1;
             }
         }
-        false
+        (false, Vec::new())
     }
 }
 
@@ -536,7 +586,13 @@ fn get_interface_instance_id(iface: &str) -> Option<String> {
     }
 }
 
-fn query_recent_kernel_pnp_blockers() -> Vec<EjectBlocker> {
+fn query_recent_kernel_pnp_blockers(
+    target_instance_ids: &[String],
+    attempt_start_utc: &str,
+) -> Vec<EjectBlocker> {
+    if target_instance_ids.is_empty() {
+        return Vec::new();
+    }
     unsafe {
         let query = w!("*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and EventID=225]]");
         let flags = EvtQueryChannelPath.0 | EvtQueryReverseDirection.0;
@@ -544,7 +600,7 @@ fn query_recent_kernel_pnp_blockers() -> Vec<EjectBlocker> {
             return Vec::new();
         };
 
-        let mut events = [0isize; 3];
+        let mut events = [0isize; 10];
         let mut returned = 0u32;
         let mut blockers = Vec::new();
         if EvtNext(handle, &mut events, 1000, 0, &mut returned).is_ok() {
@@ -577,8 +633,14 @@ fn query_recent_kernel_pnp_blockers() -> Vec<EjectBlocker> {
                         let xml = String::from_utf16_lossy(
                             &buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())],
                         );
-                        if let Some((pid, name)) = parse_kernel_pnp_225_xml(&xml) {
-                            blockers.push(make_blocker(&name, pid, "Eject veto log"));
+                        if let Some(ev) = parse_kernel_pnp_225_event(&xml) {
+                            if matches_eject_attempt(&ev, target_instance_ids, attempt_start_utc) {
+                                blockers.push(make_blocker(
+                                    &ev.process_name,
+                                    ev.pid,
+                                    "Eject veto log",
+                                ));
+                            }
                         }
                     }
                 }
