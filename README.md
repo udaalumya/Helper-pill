@@ -1,6 +1,6 @@
 # Helper Pill
 
-A small pill at the top of your Windows 11 screen for everyday PC annoyances. Written in Rust. Early version (0.1.0).
+A small pill at the top of your Windows 11 screen for everyday PC annoyances. Written in Rust. Early version (0.1.1).
 
 ## Features
 
@@ -8,8 +8,9 @@ A small pill at the top of your Windows 11 screen for everyday PC annoyances. Wr
 - **Tidy-up:** finds `.exe`/`.msi` installers older than 30 days and exact duplicates. Nothing is ticked by default. Ticked files move to `Downloads\To review`.
 - **Slow PC:** shows the apps using the most memory and processor, and can ask an app to close after you confirm.
 - **Eject:** tries to eject a USB drive and shows which apps may be using it.
+- **Settings:** right-click the tray icon and choose **Settings** to configure **General** (Start with Windows), **Behaviour** (open on Hover or Click, delay, hide in fullscreen), and **Appearance** (Theme, Accent, Size, Opacity).
 
-The pill expands on hover and hides during fullscreen apps. To quit, right-click its tray icon.
+The pill uses Windows 11 backdrop blur (with a solid fallback when transparency effects are off), expands on hover by default, and hides during fullscreen apps. To quit, right-click its tray icon.
 
 ## Limitations
 
