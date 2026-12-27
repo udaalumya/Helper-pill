@@ -12,8 +12,9 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROPTYPE};
 use windows::Win32::Foundation::{
-    CloseHandle, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
-    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HWND, LPARAM, MAX_PATH, S_OK, WPARAM,
+    CloseHandle, GetLastError, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, HWND,
+    LPARAM, MAX_PATH, S_OK, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
@@ -40,6 +41,7 @@ use windows::Win32::System::RestartManager::{
     RM_PROCESS_INFO,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Screenshots, ILCreateFromPathW, ILFree,
@@ -777,5 +779,49 @@ pub fn get_windows_accent_rgb() -> Option<(f32, f32, f32)> {
         } else {
             None
         }
+    }
+}
+
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Acquires the app-wide single-instance mutex (`Local\HelperPillSingleInstance`).
+/// Returns `None` if another instance is already running.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    acquire_named_single_instance(w!("Local\\HelperPillSingleInstance"))
+}
+
+fn acquire_named_single_instance(name: PCWSTR) -> Option<SingleInstanceGuard> {
+    unsafe {
+        let handle = CreateMutexW(None, false, name).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_mutex_blocks_second_instance_until_dropped() {
+        let name = format!("Local\\HelperPillTestMutex_{}", std::process::id());
+        let w_name = to_wide_null(&name);
+        let guard = acquire_named_single_instance(PCWSTR(w_name.as_ptr()));
+        assert!(guard.is_some());
+        assert!(acquire_named_single_instance(PCWSTR(w_name.as_ptr())).is_none());
+        drop(guard);
+        let guard2 = acquire_named_single_instance(PCWSTR(w_name.as_ptr()));
+        assert!(guard2.is_some());
     }
 }

@@ -12,6 +12,9 @@ mod tidy_up;
 mod window;
 
 fn main() {
+    let Some(_instance_guard) = shell_ops::acquire_single_instance() else {
+        return;
+    };
     if let Err(err) = window::run() {
         let _ = err;
     }
