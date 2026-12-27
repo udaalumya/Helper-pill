@@ -87,12 +87,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::eject_check::{has_resolved_file_or_folder, EjectCheckResult, RemovableDrive};
 use crate::pill_logic::{
-    compute_pill_geometry_for_tab, compute_pill_geometry_full,
-    format_closed_pill_label, hit_test_eject, hit_test_recent_file_row, hit_test_slow_pc,
+    compute_pill_geometry_for_tab, compute_pill_geometry_with_popup, format_closed_pill_label,
+    hit_test_eject, hit_test_popup_action, hit_test_recent_file_row, hit_test_slow_pc,
     hit_test_tab_bar, hit_test_tidy_action, hit_test_tidy_row, is_rect_covering_monitor,
     is_shell_desktop_class, resolve_closed_pill_news, resolve_collapsed_mode,
-    resolve_palette_glass, should_hide_for_fullscreen, ClosedPillNews, CollapsedMode, EjectHit,
-    PillGeometry, PillPalette, PillTab, Rect, Rgba,
+    resolve_palette_glass, should_hide_for_fullscreen, should_show_popup, ClosedPillNews,
+    CollapsedMode, EjectHit, PillGeometry, PillPalette, PillTab, PopupEvent, Rect, Rgba,
     SlowPcHit, TidyAction, AMBER_ACCENT_RGB, EJECT_BLOCKER_ROW_HEIGHT_DIP,
     EJECT_DRIVE_ROW_HEIGHT_DIP, eject_layout, MAX_RECENT_FILES, MAX_TIDY_VISIBLE,
     RECENT_LIST_TOP_DIP, RECENT_ROW_HEIGHT_DIP, SLOW_CPU_TOP_DIP, SLOW_MEM_TOP_DIP,
@@ -131,6 +131,7 @@ const FILES_DEBOUNCE_TIMER_ID: usize = 2;
 const OPEN_DELAY_TIMER_ID: usize = 3;
 const CLOSE_DELAY_TIMER_ID: usize = 4;
 const NEWS_CLEAR_TIMER_ID: usize = 5;
+const POPUP_TIMER_ID: usize = 6;
 const TRAY_ICON_ID: u32 = 1;
 const IDM_QUIT: u32 = 1001;
 const IDM_SETTINGS: u32 = 1002;
@@ -166,6 +167,7 @@ struct PillApp {
     hovering_thin_line: bool,
     news_safe_unplug: Option<char>,
     news_new_download: Option<String>,
+    active_popup: Option<PopupEvent>,
     geom: PillGeometry,
     known_folders: Vec<(FolderSource, PathBuf)>,
     recent_files: Vec<RecentFile>,
@@ -439,6 +441,7 @@ impl PillApp {
             hovering_thin_line: false,
             news_safe_unplug: None,
             news_new_download: None,
+            active_popup: None,
             geom: initial_geom,
             known_folders,
             recent_files,
@@ -606,11 +609,12 @@ impl PillApp {
         }
 
         let is_thin_line = !self.hovered
+            && self.active_popup.is_none()
             && resolve_collapsed_mode(self.minimized_for_max, self.hovering_thin_line)
                 == CollapsedMode::ThinLine;
 
         let dot_brush = dc.CreateSolidColorBrush(&to_d2d_color(pal.accent), None)?;
-        if !is_thin_line {
+        if !is_thin_line && (self.hovered || self.active_popup.is_none()) {
             let dot_center_y = if self.hovered { 19.0 } else { h / 2.0 };
             dc.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -651,23 +655,109 @@ impl PillApp {
                 &dot_brush,
             );
         } else if !self.hovered {
-            let news = self.current_closed_news();
-            let label = format_closed_pill_label(news.as_ref());
-            let title: Vec<u16> = label.encode_utf16().collect();
-            let title_rect = D2D_RECT_F {
-                left: 30.0,
-                top: 0.0,
-                right: w - 14.0,
-                bottom: h,
-            };
-            dc.DrawText(
-                &title,
-                &self.title_format,
-                &title_rect,
-                &text_brush,
-                Default::default(),
-                Default::default(),
-            );
+            if let Some(popup) = &self.active_popup {
+                let fallback_bg = dc.CreateSolidColorBrush(&to_d2d_color(pal.btn_bg), None)?;
+                let (icon_key, icon_path, title_txt, sub_txt, btn_txt) = match popup {
+                    PopupEvent::DownloadFinished { name, path } => (
+                        format!("file:{}", path.to_string_lossy().to_lowercase()),
+                        Some(path.as_path()),
+                        "New download",
+                        name.as_str(),
+                        "Open",
+                    ),
+                    PopupEvent::UsbDrivePlugged { letter, label } => (
+                        format!("drive:{letter}"),
+                        None,
+                        "USB drive ready",
+                        label.as_str(),
+                        "Eject",
+                    ),
+                };
+                self.draw_row_icon(
+                    &dc,
+                    &icon_key,
+                    icon_path,
+                    D2D_RECT_F {
+                        left: 14.0,
+                        top: 16.0,
+                        right: 36.0,
+                        bottom: 38.0,
+                    },
+                    &fallback_bg,
+                    &accent_brush,
+                );
+
+                let t_u16: Vec<u16> = title_txt.encode_utf16().collect();
+                dc.DrawText(
+                    &t_u16,
+                    &self.row_name_format,
+                    &D2D_RECT_F {
+                        left: 44.0,
+                        top: 8.0,
+                        right: 216.0,
+                        bottom: 26.0,
+                    },
+                    &text_brush,
+                    Default::default(),
+                    Default::default(),
+                );
+                let s_u16: Vec<u16> = sub_txt.encode_utf16().collect();
+                dc.DrawText(
+                    &s_u16,
+                    &self.subtitle_format,
+                    &D2D_RECT_F {
+                        left: 44.0,
+                        top: 26.0,
+                        right: 216.0,
+                        bottom: 46.0,
+                    },
+                    &sub_brush,
+                    Default::default(),
+                    Default::default(),
+                );
+
+                let act_rect = D2D_RECT_F {
+                    left: 224.0,
+                    top: 12.0,
+                    right: 288.0,
+                    bottom: 42.0,
+                };
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: act_rect,
+                        radiusX: 14.0,
+                        radiusY: 14.0,
+                    },
+                    &accent_brush,
+                );
+                let b_u16: Vec<u16> = btn_txt.encode_utf16().collect();
+                dc.DrawText(
+                    &b_u16,
+                    &self.center_format,
+                    &act_rect,
+                    &accent_text_brush,
+                    Default::default(),
+                    Default::default(),
+                );
+            } else {
+                let news = self.current_closed_news();
+                let label = format_closed_pill_label(news.as_ref());
+                let title: Vec<u16> = label.encode_utf16().collect();
+                let title_rect = D2D_RECT_F {
+                    left: 30.0,
+                    top: 0.0,
+                    right: w - 14.0,
+                    bottom: h,
+                };
+                dc.DrawText(
+                    &title,
+                    &self.title_format,
+                    &title_rect,
+                    &text_brush,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
         } else {
             // Segmented tab bar container
             let seg_track_brush = dc.CreateSolidColorBrush(
@@ -1679,7 +1769,7 @@ impl PillApp {
         let collapsed_mode =
             resolve_collapsed_mode(self.minimized_for_max, self.hovering_thin_line);
         let has_news = self.current_closed_news().is_some();
-        self.geom = compute_pill_geometry_full(
+        self.geom = compute_pill_geometry_with_popup(
             monitor,
             self.dpi,
             self.hovered,
@@ -1688,6 +1778,7 @@ impl PillApp {
             self.settings.size.scale(),
             collapsed_mode,
             has_news,
+            self.active_popup.is_some(),
         );
 
         SetWindowPos(
@@ -1793,9 +1884,23 @@ impl PillApp {
         });
     }
 
+    unsafe fn show_popup(&mut self, ev: PopupEvent) { unsafe {
+        if !should_show_popup(
+            self.settings.popups_enabled,
+            self.hidden_for_fullscreen,
+            self.hovered,
+        ) {
+            return;
+        }
+        self.active_popup = Some(ev);
+        SetTimer(Some(self.hwnd), POPUP_TIMER_ID, 4000, None);
+        let _ = self.update_layout_and_redraw();
+    }}
+
     unsafe fn refresh_recent_files(&mut self, from_watcher: bool) { unsafe {
         let prev_paths: Vec<PathBuf> = self.recent_files.iter().map(|f| f.path.clone()).collect();
         self.recent_files = scan_recent_files(&self.known_folders, MAX_RECENT_FILES);
+        let mut new_dl_popup = None;
         if from_watcher {
             if let Some(new_dl) = self
                 .recent_files
@@ -1804,17 +1909,29 @@ impl PillApp {
             {
                 self.news_new_download = Some(new_dl.name.clone());
                 SetTimer(Some(self.hwnd), NEWS_CLEAR_TIMER_ID, 10_000, None);
+                new_dl_popup = Some(PopupEvent::DownloadFinished {
+                    name: new_dl.name.clone(),
+                    path: new_dl.path.clone(),
+                });
             }
         }
         if self.hovered && self.active_tab == PillTab::Recent {
             self.hovered_row = None;
             let _ = self.update_layout_and_redraw();
+        } else if let Some(ev) = new_dl_popup {
+            self.show_popup(ev);
+            if self.active_popup.is_none() && !self.hovered {
+                let _ = self.update_layout_and_redraw();
+            }
         } else if from_watcher && !self.hovered {
             let _ = self.update_layout_and_redraw();
         }
     }}
 
     unsafe fn open_pill(&mut self) { unsafe {
+        if self.active_popup.take().is_some() {
+            let _ = KillTimer(Some(self.hwnd), POPUP_TIMER_ID);
+        }
         if self.open_timer_active {
             let _ = KillTimer(Some(self.hwnd), OPEN_DELAY_TIMER_ID);
             self.open_timer_active = false;
@@ -1891,6 +2008,9 @@ impl PillApp {
         if should_hide != self.hidden_for_fullscreen {
             self.hidden_for_fullscreen = should_hide;
             if should_hide {
+                if self.active_popup.take().is_some() {
+                    let _ = KillTimer(Some(self.hwnd), POPUP_TIMER_ID);
+                }
                 if self.hovered {
                     self.hovered = false;
                     self.tracking_leave = false;
@@ -2240,6 +2360,32 @@ unsafe extern "system" fn wnd_proc(
 
         WM_LBUTTONDOWN => {
             if !app.hovered {
+                if let Some(popup) = app.active_popup.clone() {
+                    let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let scale = 96.0 / (app.dpi.max(96) as f32 * app.settings.size.scale());
+                    let x_dip = x_px as f32 * scale;
+                    let y_dip = y_px as f32 * scale;
+                    if hit_test_popup_action(x_dip, y_dip) {
+                        app.active_popup = None;
+                        let _ = KillTimer(Some(hwnd), POPUP_TIMER_ID);
+                        match popup {
+                            PopupEvent::DownloadFinished { path, .. } => {
+                                open_file(&path);
+                                let _ = app.update_layout_and_redraw();
+                            }
+                            PopupEvent::UsbDrivePlugged { letter, .. } => {
+                                app.active_tab = PillTab::Eject;
+                                app.eject_drives = list_removable_drives();
+                                app.eject_active_letter = Some(letter);
+                                app.eject_admin_checked = false;
+                                app.open_pill();
+                                app.start_eject_check(letter, true, false);
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                }
                 if app.settings.open_mode == OpenMode::Click {
                     app.open_pill();
                 }
@@ -2674,6 +2820,11 @@ unsafe extern "system" fn wnd_proc(
                 if !app.hovered {
                     let _ = app.update_layout_and_redraw();
                 }
+            } else if wparam.0 == POPUP_TIMER_ID {
+                let _ = KillTimer(Some(hwnd), POPUP_TIMER_ID);
+                if app.active_popup.take().is_some() && !app.hovered {
+                    let _ = app.update_layout_and_redraw();
+                }
             } else if wparam.0 == OPEN_DELAY_TIMER_ID {
                 let _ = KillTimer(Some(hwnd), OPEN_DELAY_TIMER_ID);
                 app.open_timer_active = false;
@@ -2766,11 +2917,23 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_DEVICECHANGE => {
-            app.eject_drives = list_removable_drives();
+            let prev_letters: Vec<char> = app.eject_drives.iter().map(|d| d.letter).collect();
+            let new_drives = list_removable_drives();
+            let newly_plugged = new_drives
+                .iter()
+                .find(|d| !prev_letters.contains(&d.letter))
+                .cloned();
+            app.eject_drives = new_drives;
             app.news_safe_unplug = None;
+            if let Some(d) = newly_plugged {
+                app.show_popup(PopupEvent::UsbDrivePlugged {
+                    letter: d.letter,
+                    label: d.label,
+                });
+            }
             if app.hovered && app.active_tab == PillTab::Eject {
                 let _ = app.draw();
-            } else if !app.hovered {
+            } else if !app.hovered && app.active_popup.is_none() {
                 let _ = app.update_layout_and_redraw();
             }
             LRESULT(0)

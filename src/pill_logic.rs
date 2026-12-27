@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use crate::recent_files::format_size;
 
 /// Axis-aligned rectangle in screen pixels.
@@ -35,6 +37,9 @@ const COLLAPSED_WIDTH_DIP: f32 = 148.0;
 const COLLAPSED_NEWS_WIDTH_DIP: f32 = 180.0;
 const COLLAPSED_HEIGHT_DIP: f32 = 32.0;
 const COLLAPSED_RADIUS_DIP: f32 = 16.0;
+pub const POPUP_WIDTH_DIP: f32 = 300.0;
+pub const POPUP_HEIGHT_DIP: f32 = 54.0;
+pub const POPUP_RADIUS_DIP: f32 = 20.0;
 pub const THIN_LINE_WIDTH_DIP: f32 = 116.0;
 pub const THIN_LINE_HEIGHT_DIP: f32 = 6.0;
 pub const THIN_TOP_MARGIN_DIP: f32 = 10.0;
@@ -364,6 +369,24 @@ pub fn dip_to_px(dip: f32, dpi: u32) -> i32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupEvent {
+    DownloadFinished { name: String, path: PathBuf },
+    UsbDrivePlugged { letter: char, label: String },
+}
+
+pub fn should_show_popup(
+    popups_enabled: bool,
+    hidden_for_fullscreen: bool,
+    pill_expanded: bool,
+) -> bool {
+    popups_enabled && !hidden_for_fullscreen && !pill_expanded
+}
+
+pub fn hit_test_popup_action(x_dip: f32, y_dip: f32) -> bool {
+    (224.0..=288.0).contains(&x_dip) && (12.0..=42.0).contains(&y_dip)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClosedPillNews {
     SafeToUnplug(char),
     NewDownload(String),
@@ -467,6 +490,30 @@ pub fn compute_pill_geometry_full(
     collapsed_mode: CollapsedMode,
     has_news: bool,
 ) -> PillGeometry {
+    compute_pill_geometry_with_popup(
+        monitor,
+        dpi,
+        expanded,
+        tab,
+        item_count,
+        size_scale,
+        collapsed_mode,
+        has_news,
+        false,
+    )
+}
+
+pub fn compute_pill_geometry_with_popup(
+    monitor: Rect,
+    dpi: u32,
+    expanded: bool,
+    tab: PillTab,
+    item_count: usize,
+    size_scale: f32,
+    collapsed_mode: CollapsedMode,
+    has_news: bool,
+    popup_active: bool,
+) -> PillGeometry {
     let (width_dip, height_dip, corner_radius_dip) = if expanded {
         match tab {
             PillTab::Recent => {
@@ -493,6 +540,8 @@ pub fn compute_pill_geometry_full(
             PillTab::SlowPc => (EXPANDED_WIDTH_DIP, SLOW_PC_HEIGHT_DIP, EXPANDED_RADIUS_DIP),
             PillTab::Eject => (EXPANDED_WIDTH_DIP, EJECT_HEIGHT_DIP, EXPANDED_RADIUS_DIP),
         }
+    } else if popup_active {
+        (POPUP_WIDTH_DIP, POPUP_HEIGHT_DIP, POPUP_RADIUS_DIP)
     } else if collapsed_mode == CollapsedMode::ThinLine {
         (
             THIN_LINE_WIDTH_DIP,
@@ -515,7 +564,7 @@ pub fn compute_pill_geometry_full(
     let eff_dpi = (dpi.max(96) as f32 * s).round() as u32;
     let width_px = dip_to_px(width_dip, eff_dpi);
     let height_px = dip_to_px(height_dip, eff_dpi);
-    let margin_dip = if !expanded && collapsed_mode == CollapsedMode::ThinLine {
+    let margin_dip = if !expanded && !popup_active && collapsed_mode == CollapsedMode::ThinLine {
         THIN_TOP_MARGIN_DIP
     } else {
         TOP_MARGIN_DIP
@@ -851,6 +900,38 @@ mod tests {
             format_closed_pill_label(space.as_ref()),
             "284.0 MB to tidy"
         );
+    }
+
+    #[test]
+    fn popup_respects_setting_fullscreen_expanded_and_hit_test() {
+        assert!(should_show_popup(true, false, false));
+        assert!(!should_show_popup(false, false, false));
+        assert!(!should_show_popup(true, true, false));
+        assert!(!should_show_popup(true, false, true));
+
+        assert!(hit_test_popup_action(250.0, 27.0));
+        assert!(!hit_test_popup_action(100.0, 27.0));
+
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let pg = compute_pill_geometry_with_popup(
+            monitor,
+            96,
+            false,
+            PillTab::Recent,
+            0,
+            1.0,
+            CollapsedMode::ThinLine,
+            false,
+            true,
+        );
+        assert_eq!(pg.width_px, 300);
+        assert_eq!(pg.height_px, 54);
+        assert_eq!(pg.y, 10);
     }
 
     #[test]

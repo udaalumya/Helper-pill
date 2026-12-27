@@ -33,7 +33,7 @@ impl SettingsCategory {
     pub fn card_count(self) -> usize {
         match self {
             SettingsCategory::General => 1,
-            SettingsCategory::Behaviour => 3,
+            SettingsCategory::Behaviour => 4,
             SettingsCategory::Appearance => 4,
         }
     }
@@ -101,6 +101,11 @@ pub fn cards_for_category(category: SettingsCategory, s: &Settings) -> Vec<CardV
                 title: "Hide in fullscreen",
                 description: "Hide the pill over fullscreen apps and videos",
                 control: CardControl::Switch(s.hide_in_fullscreen),
+            },
+            CardView {
+                title: "Popups",
+                description: "Briefly expand on new downloads or USB drives",
+                control: CardControl::Switch(s.popups_enabled),
             },
         ],
         SettingsCategory::Appearance => vec![
@@ -307,6 +312,10 @@ pub fn step_card_value(
             }
             (SettingsCategory::Behaviour, 2) => {
                 settings.hide_in_fullscreen = !settings.hide_in_fullscreen;
+                true
+            }
+            (SettingsCategory::Behaviour, 3) => {
+                settings.popups_enabled = !settings.popups_enabled;
                 true
             }
             _ => false,

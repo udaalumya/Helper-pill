@@ -89,6 +89,7 @@ pub struct Settings {
     pub accent: AccentMode,
     pub size: PillSize,
     pub opacity: PillOpacity,
+    pub popups_enabled: bool,
 }
 
 impl Default for Settings {
@@ -102,6 +103,7 @@ impl Default for Settings {
             accent: AccentMode::Amber,
             size: PillSize::Normal,
             opacity: PillOpacity::Full,
+            popups_enabled: true,
         }
     }
 }
@@ -168,6 +170,11 @@ pub fn parse_settings(text: &str) -> Settings {
                 "80" => settings.opacity = PillOpacity::Eighty,
                 _ => {}
             },
+            "popups_enabled" => match val {
+                "true" => settings.popups_enabled = true,
+                "false" => settings.popups_enabled = false,
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -204,8 +211,8 @@ pub fn serialize_settings(settings: &Settings) -> String {
         PillOpacity::Eighty => "80",
     };
     format!(
-        "open_on={open_on}\ndelay={delay}\nhide_in_fullscreen={}\nstart_with_windows={}\ntheme={theme}\naccent={accent}\nsize={size}\nopacity={opacity}\n",
-        settings.hide_in_fullscreen, settings.start_with_windows
+        "open_on={open_on}\ndelay={delay}\nhide_in_fullscreen={}\nstart_with_windows={}\ntheme={theme}\naccent={accent}\nsize={size}\nopacity={opacity}\npopups_enabled={}\n",
+        settings.hide_in_fullscreen, settings.start_with_windows, settings.popups_enabled
     )
 }
 
@@ -255,6 +262,7 @@ mod tests {
             accent: AccentMode::WindowsAccent,
             size: PillSize::Large,
             opacity: PillOpacity::Eighty,
+            popups_enabled: false,
         };
         save_settings_to(&path, &custom).unwrap();
         let loaded = load_settings_from(&path);
