@@ -24,21 +24,21 @@ Helper Pill sits quietly at the top centre of your screen. Point at it (or click
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/recent.png" alt="Recent files — click to open or drag to drop"></td>
-<td width="50%"><img src="docs/images/tidy-up.png" alt="Downloads tidy-up showing old installers and duplicates with pill switches and Undo"></td>
+<td width="50%"><img src="docs/images/recent.png?v=0.3.1" alt="Recent files — click to open or drag to drop"></td>
+<td width="50%"><img src="docs/images/tidy-up.png?v=0.3.1" alt="Downloads tidy-up showing old installers and duplicates with pill switches and Undo"></td>
 </tr>
 <tr>
-<td width="50%"><img src="docs/images/slow-pc.png" alt="Slow PC view showing grouped memory and CPU usage with app icons"></td>
-<td width="50%"><img src="docs/images/eject.png" alt="Eject tab showing removable drives and the blocker reported by the secured elevated helper"></td>
+<td width="50%"><img src="docs/images/slow-pc.png?v=0.3.1" alt="Slow PC view showing grouped memory and CPU usage with app icons"></td>
+<td width="50%"><img src="docs/images/eject.png?v=0.3.1" alt="Eject tab showing removable drives and the blocker reported by the secured elevated helper"></td>
 </tr>
 </table>
 
 <p align="center">
-<img src="docs/images/settings-preview.png" width="90%" alt="Helper Pill Settings window with Appearance options and live pill preview">
+<img src="docs/images/settings-preview.png?v=0.3.1" width="90%" alt="Helper Pill Settings window with Appearance options and live pill preview">
 </p>
 
 <p align="center">
-<img src="docs/images/thin-line.png" width="90%" alt="Closed pill shrunk to a thin line over a maximised window">
+<img src="docs/images/thin-line.png?v=0.3.1" width="90%" alt="Closed pill shrunk to a thin line over a maximised window">
 </p>
 
 ## Features
