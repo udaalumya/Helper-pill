@@ -24,26 +24,30 @@ Helper Pill sits quietly at the top centre of your screen. Point at it (or click
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/recent.png" alt="Recent files with real Windows file icons, click to open, drag to drop"></td>
-<td width="50%"><img src="docs/images/slow-pc.png" alt="Slow PC view showing grouped memory and CPU usage with app icons"></td>
+<td width="50%"><img src="docs/images/recent.png" alt="Recent files — click to open or drag to drop"></td>
+<td width="50%"><img src="docs/images/tidy-up.png" alt="Downloads tidy-up showing old installers and duplicates with pill switches and Undo"></td>
 </tr>
 <tr>
-<td width="50%"><img src="docs/images/tidy-up.png" alt="Downloads tidy-up showing old installers and duplicates with pill switches and Undo"></td>
-<td width="50%"><img src="docs/images/settings-preview.png" alt="Helper Pill Settings window with Appearance options and live pill preview"></td>
+<td width="50%"><img src="docs/images/slow-pc.png" alt="Slow PC view showing grouped memory and CPU usage with app icons"></td>
+<td width="50%"><img src="docs/images/eject.png" alt="Eject tab showing removable drives and the blocker reported by the secured elevated helper"></td>
 </tr>
 </table>
 
 <p align="center">
-<img src="docs/images/thin-line.png" alt="Closed pill shrunk to a thin line over a maximised window">
+<img src="docs/images/settings-preview.png" width="90%" alt="Helper Pill Settings window with Appearance options and live pill preview">
+</p>
+
+<p align="center">
+<img src="docs/images/thin-line.png" width="90%" alt="Closed pill shrunk to a thin line over a maximised window">
 </p>
 
 ## Features
 
-- **Recent:** Lists the newest files from Downloads, Desktop, and Screenshots with real Windows file icons. Click any row to open it, or drag it straight into an email or editor. Unfinished downloads are ignored.
-- **Tidy-up:** Finds `.exe`/`.msi` installers older than 30 days and exact duplicates (by size, then BLAKE3 hash, ignoring empty files). Nothing is ticked by default. Ticked files move to `Downloads\To review` without overwriting existing files, with Undo.
+- **Recent:** Lists the newest files from Downloads, Desktop, and Screenshots with real Windows file icons. Click any row to open it, or drag it straight into an email or editor (copy and link only, never move). Unfinished downloads are ignored.
+- **Tidy-up:** Finds `.exe`/`.msi` installers older than 30 days and exact duplicates (by size, then BLAKE3 hash, ignoring empty files and preferring to keep original names over `(1)` or `copy`). Nothing is ticked by default. Ticked files move to `Downloads\To review` without overwriting existing files or leaving partial copies, with Undo.
 - **Slow PC:** Groups processes by app with real app icons, explains CPU and memory usage in one plain sentence, and lets you ask an app to close normally (with confirmation). System processes are protected.
-- **Eject:** Lists connected USB and removable drives on their own rows and updates automatically when drives are plugged in or removed. Ejects without admin rights first; if blocked and no app can be named, **Find what's using it** launches a separate read-only elevated helper (`eject_helper.exe`) to check open files, folders, running programs, and loaded modules on that drive.
-- **Popups & closed status:** Briefly shows non-focusing status or one-action popups for finished downloads and newly plugged USB drives (can be toggled off in Settings).
+- **Eject:** Lists connected USB and removable drives on their own rows and updates automatically when drives are plugged in or removed. Ejects without admin rights first; if blocked and no app can be named, **Find what's using it** launches a separate read-only elevated helper (`eject_helper.exe`) from beside `helper-pill.exe` and returns results over a secured, user-restricted named pipe with a timeout (never `%TEMP%`). Failures and cancellations are reported separately from "nothing found".
+- **Popups & closed status:** Briefly shows non-focusing status or one-action popups for genuinely new finished downloads and newly plugged USB drives (can be toggled off in Settings).
 - **Settings:** Right-click the tray icon and choose **Settings** for **General** (Start with Windows), **Behaviour** (Open on Hover/Click, Delay, Hide in fullscreen, Popups), and **Appearance** (Theme, Accent, Size, Opacity, and a live preview).
 
 ## Install & Run
