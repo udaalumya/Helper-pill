@@ -12,17 +12,26 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROPTYPE};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, HWND,
-    LPARAM, MAX_PATH, S_OK, WPARAM,
+    CloseHandle, GetLastError, LocalFree, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP,
+    DRAGDROP_S_USEDEFAULTCURSORS, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
+    ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, HANDLE, HLOCAL, HWND,
+    LPARAM, MAX_PATH, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS,
 };
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
-    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW, ReadFile,
+    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
 };
 use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
 use windows::Win32::System::EventLog::{
@@ -36,7 +45,11 @@ use windows::Win32::System::Ioctl::{
 };
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
-    DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    DROPEFFECT_NONE,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -48,10 +61,11 @@ use windows::Win32::System::RestartManager::{
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, INFINITE,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, ResetEvent, WaitForMultipleObjects,
+    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Screenshots, ILCreateFromPathW,
     ILFree, IShellFolder, SHBindToParent, SHFILEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
@@ -64,9 +78,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::eject_check::{
-    build_eject_summary, build_eject_summary_with_admin, is_clean_eject_result,
-    is_ejectable_bus_and_media, make_blocker, matches_eject_attempt, parse_eject_helper_output,
-    parse_kernel_pnp_225_event, EjectBlocker, EjectCheckResult, RemovableDrive,
+    build_eject_failure_summary, build_eject_summary, build_eject_summary_with_admin,
+    is_clean_eject_result, is_ejectable_bus_and_media, make_blocker, matches_eject_attempt,
+    parse_helper_pipe_response, parse_kernel_pnp_225_event, EjectBlocker, EjectCheckResult,
+    RemovableDrive,
 };
 use crate::recent_files::FolderSource;
 
@@ -142,6 +157,10 @@ impl IDropSource_Impl for PillDropSource_Impl {
     }
 }
 
+/// Allowed OLE drag-and-drop effects when dragging from Recent (never Move).
+pub const RECENT_DRAG_ALLOWED_EFFECTS: DROPEFFECT =
+    DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0);
+
 /// Starts a native Windows Shell OLE drag-and-drop operation for `path`.
 pub fn drag_drop_file(path: &Path) -> windows::core::Result<()> {
     let wide: Vec<u16> = path
@@ -174,7 +193,7 @@ pub fn drag_drop_file(path: &Path) -> windows::core::Result<()> {
         let _ = DoDragDrop(
             &data_obj,
             &drop_source,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+            RECENT_DRAG_ALLOWED_EFFECTS,
             &mut effect,
         );
         Ok(())
@@ -399,29 +418,323 @@ pub fn check_and_try_eject(drive_letter: char, try_eject: bool) -> EjectCheckRes
     }
 }
 
+const EJECT_PIPE_PREFIX: &str = r"\\.\pipe\helper_pill_eject_";
+const EJECT_HELPER_TIMEOUT_MS: u32 = 15_000;
+const EJECT_PIPE_MAX_BYTES: usize = 1024 * 1024;
+
+/// Resolves the elevated helper executable strictly as an absolute path in the
+/// same directory as `current_exe`. Never returns a bare filename.
+pub fn resolve_eject_helper_path(current_exe: Option<&Path>) -> Option<PathBuf> {
+    let exe = current_exe?;
+    let dir = exe.parent()?;
+    let candidate = dir.join("eject_helper.exe");
+    if candidate.is_absolute() && candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn current_user_sid_string() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_pwstr = PWSTR::null();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr).is_err() || sid_pwstr.is_null() {
+            return None;
+        }
+        let sid_str = sid_pwstr.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(sid_pwstr.0 as *mut c_void)));
+        sid_str
+    }
+}
+
+fn make_eject_pipe_name() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{EJECT_PIPE_PREFIX}{}_{:x}_{seq}", std::process::id(), nanos)
+}
+
+fn create_secured_eject_pipe(pipe_name: &str) -> windows::core::Result<HANDLE> {
+    let user_sid = current_user_sid_string()
+        .ok_or_else(|| windows::core::Error::from_thread())?;
+    // Protected DACL: current user, SYSTEM, and Built-in Administrators only.
+    let sddl = format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)(A;;GA;;;BA)");
+    let w_sddl = to_wide_null(&sddl);
+    let w_pipe = to_wide_null(pipe_name);
+
+    unsafe {
+        let mut psd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(w_sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut psd,
+            None,
+        )?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: psd.0,
+            bInheritHandle: BOOL(0),
+        };
+        let handle = CreateNamedPipeW(
+            PCWSTR(w_pipe.as_ptr()),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            0,
+            65_536,
+            0,
+            Some(&sa),
+        );
+        let _ = LocalFree(Some(HLOCAL(psd.0)));
+        if handle.is_invalid() {
+            return Err(windows::core::Error::from_thread());
+        }
+        Ok(handle)
+    }
+}
+
+fn begin_pipe_connect(
+    pipe: HANDLE,
+    event: HANDLE,
+) -> std::result::Result<(Box<OVERLAPPED>, bool), String> {
+    unsafe {
+        let _ = ResetEvent(event);
+        let mut ov = Box::new(OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        });
+        match ConnectNamedPipe(pipe, Some(&mut *ov)) {
+            Ok(()) => Ok((ov, true)),
+            Err(_) => {
+                let err = GetLastError();
+                if err == ERROR_PIPE_CONNECTED {
+                    Ok((ov, true))
+                } else if err == ERROR_IO_PENDING {
+                    Ok((ov, false))
+                } else {
+                    Err(format!("pipe connect failed ({})", err.0))
+                }
+            }
+        }
+    }
+}
+
+fn read_pipe_with_timeout(
+    pipe: HANDLE,
+    event: HANDLE,
+    connect_ov: Box<OVERLAPPED>,
+    already_connected: bool,
+    proc_handle: Option<HANDLE>,
+    timeout_ms: u32,
+) -> std::result::Result<String, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+
+    unsafe {
+        if !already_connected {
+            let rem = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u32;
+            if rem == 0 {
+                let _ = CancelIoEx(pipe, Some(&*connect_ov));
+                let mut ignored = 0u32;
+                let _ = GetOverlappedResult(pipe, &*connect_ov, &mut ignored, true);
+                return Err("timed out".to_string());
+            }
+            let wait_res = if let Some(hp) = proc_handle {
+                let handles = [event, hp];
+                WaitForMultipleObjects(&handles, false, rem)
+            } else {
+                WaitForSingleObject(event, rem)
+            };
+            if wait_res == WAIT_OBJECT_0 {
+                let mut dummy = 0u32;
+                if GetOverlappedResult(pipe, &*connect_ov, &mut dummy, false).is_err() {
+                    return Err("pipe connect interrupted".to_string());
+                }
+            } else if proc_handle.is_some() && wait_res.0 == WAIT_OBJECT_0.0 + 1 {
+                let _ = CancelIoEx(pipe, Some(&*connect_ov));
+                let mut ignored = 0u32;
+                let _ = GetOverlappedResult(pipe, &*connect_ov, &mut ignored, true);
+                return Err("helper exited without reporting".to_string());
+            } else if wait_res == WAIT_TIMEOUT {
+                let _ = CancelIoEx(pipe, Some(&*connect_ov));
+                let mut ignored = 0u32;
+                let _ = GetOverlappedResult(pipe, &*connect_ov, &mut ignored, true);
+                return Err("timed out".to_string());
+            } else {
+                let _ = CancelIoEx(pipe, Some(&*connect_ov));
+                let mut ignored = 0u32;
+                let _ = GetOverlappedResult(pipe, &*connect_ov, &mut ignored, true);
+                return Err("pipe wait failed".to_string());
+            }
+        }
+        drop(connect_ov);
+
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if data.len() >= EJECT_PIPE_MAX_BYTES {
+                return Err("response exceeded size limit".to_string());
+            }
+            let _ = ResetEvent(event);
+            let mut ov = OVERLAPPED {
+                hEvent: event,
+                ..Default::default()
+            };
+            let mut bytes_read = 0u32;
+            let read_res = ReadFile(
+                pipe,
+                Some(&mut chunk),
+                Some(&mut bytes_read),
+                Some(&mut ov),
+            );
+            match read_res {
+                Ok(()) => {
+                    if bytes_read == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&chunk[..bytes_read as usize]);
+                }
+                Err(_) => {
+                    let err = GetLastError();
+                    if err == ERROR_BROKEN_PIPE {
+                        break;
+                    } else if err == ERROR_IO_PENDING {
+                        let rem = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis() as u32;
+                        if rem == 0 {
+                            let _ = CancelIoEx(pipe, Some(&ov));
+                            let mut ignored = 0u32;
+                            let _ = GetOverlappedResult(pipe, &ov, &mut ignored, true);
+                            return Err("timed out".to_string());
+                        }
+                        let wait_res = WaitForSingleObject(event, rem);
+                        if wait_res == WAIT_TIMEOUT {
+                            let _ = CancelIoEx(pipe, Some(&ov));
+                            let mut ignored = 0u32;
+                            let _ = GetOverlappedResult(pipe, &ov, &mut ignored, true);
+                            return Err("timed out".to_string());
+                        } else if wait_res != WAIT_OBJECT_0 {
+                            let _ = CancelIoEx(pipe, Some(&ov));
+                            return Err("pipe read wait failed".to_string());
+                        }
+                        match GetOverlappedResult(pipe, &ov, &mut bytes_read, false) {
+                            Ok(()) => {
+                                if bytes_read == 0 {
+                                    break;
+                                }
+                                data.extend_from_slice(&chunk[..bytes_read as usize]);
+                            }
+                            Err(_) => {
+                                let g_err = GetLastError();
+                                if g_err == ERROR_BROKEN_PIPE {
+                                    break;
+                                }
+                                return Err(format!("pipe read failed ({})", g_err.0));
+                            }
+                        }
+                    } else {
+                        return Err(format!("pipe read failed ({})", err.0));
+                    }
+                }
+            }
+        }
+
+        String::from_utf8(data).map_err(|_| "invalid UTF-8 in helper response".to_string())
+    }
+}
+
 /// Launches the separate read-only `eject_helper.exe` with UAC elevation to inspect
 /// open file/folder handles, running executables, and loaded modules on `drive_letter:`.
+/// Results are returned over a secured single-instance named pipe with a timeout.
 pub fn run_elevated_eject_helper(drive_letter: char) -> EjectCheckResult {
-    let helper_path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|dir| dir.join("eject_helper.exe")))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("eject_helper.exe"));
+    let Some(helper_path) = resolve_eject_helper_path(std::env::current_exe().ok().as_deref())
+    else {
+        return EjectCheckResult {
+            drive_letter,
+            ejected: false,
+            message: "Eject helper not found next to Helper Pill. Don't unplug.".to_string(),
+            blockers: Vec::new(),
+        };
+    };
 
-    let out_path = std::env::temp_dir().join(format!(
-        "helper_pill_eject_{}_{}.txt",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
+    let pipe_name = make_eject_pipe_name();
+    let pipe = match create_secured_eject_pipe(&pipe_name) {
+        Ok(h) => h,
+        Err(_) => {
+            return EjectCheckResult {
+                drive_letter,
+                ejected: false,
+                message: build_eject_failure_summary("could not create result pipe"),
+                blockers: Vec::new(),
+            };
+        }
+    };
+
+    let event = match unsafe { CreateEventW(None, true, false, None) } {
+        Ok(ev) => ev,
+        Err(_) => {
+            unsafe {
+                let _ = CloseHandle(pipe);
+            }
+            return EjectCheckResult {
+                drive_letter,
+                ejected: false,
+                message: build_eject_failure_summary("could not create pipe event"),
+                blockers: Vec::new(),
+            };
+        }
+    };
+
+    let (connect_ov, already_connected) = match begin_pipe_connect(pipe, event) {
+        Ok(state) => state,
+        Err(reason) => {
+            unsafe {
+                let _ = CloseHandle(event);
+                let _ = CloseHandle(pipe);
+            }
+            return EjectCheckResult {
+                drive_letter,
+                ejected: false,
+                message: build_eject_failure_summary(&reason),
+                blockers: Vec::new(),
+            };
+        }
+    };
 
     let w_exe = to_wide_null(&helper_path.to_string_lossy());
-    let params = format!("--drive {drive_letter} --out \"{}\"", out_path.display());
+    let params = format!("--drive {drive_letter} --pipe {pipe_name}");
     let w_params = to_wide_null(&params);
 
-    let launched = unsafe {
+    let proc_handle = unsafe {
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
@@ -432,40 +745,104 @@ pub fn run_elevated_eject_helper(drive_letter: char) -> EjectCheckResult {
             ..Default::default()
         };
         if ShellExecuteExW(&mut sei).is_ok() {
-            if !sei.hProcess.is_invalid() {
-                let _ = WaitForSingleObject(sei.hProcess, INFINITE);
-                let _ = CloseHandle(sei.hProcess);
+            if sei.hProcess.is_invalid() {
+                Some(HANDLE::default())
+            } else {
+                Some(sei.hProcess)
             }
-            true
         } else {
-            false
+            None
         }
     };
 
-    if !launched {
-        let _ = std::fs::remove_file(&out_path);
+    let Some(hproc_raw) = proc_handle else {
+        unsafe {
+            let _ = CancelIoEx(pipe, Some(&*connect_ov));
+            let mut ignored = 0u32;
+            let _ = GetOverlappedResult(pipe, &*connect_ov, &mut ignored, true);
+            let _ = CloseHandle(event);
+            let _ = CloseHandle(pipe);
+        }
         return EjectCheckResult {
             drive_letter,
             ejected: false,
             message: "Admin check cancelled or unavailable. Don't unplug.".to_string(),
             blockers: Vec::new(),
         };
+    };
+
+    let valid_hproc = if hproc_raw.0.is_null() {
+        None
+    } else {
+        Some(hproc_raw)
+    };
+
+    let read_res = read_pipe_with_timeout(
+        pipe,
+        event,
+        connect_ov,
+        already_connected,
+        valid_hproc,
+        EJECT_HELPER_TIMEOUT_MS,
+    );
+
+    let exit_code = if let Some(hp) = valid_hproc {
+        unsafe {
+            let wait_exit = WaitForSingleObject(hp, 3000);
+            let mut code = 0u32;
+            let got = if wait_exit == WAIT_OBJECT_0
+                && GetExitCodeProcess(hp, &mut code).is_ok()
+            {
+                Some(code)
+            } else {
+                None
+            };
+            let _ = CloseHandle(hp);
+            got
+        }
+    } else {
+        None
+    };
+
+    unsafe {
+        let _ = DisconnectNamedPipe(pipe);
+        let _ = CloseHandle(event);
+        let _ = CloseHandle(pipe);
     }
 
-    let raw = std::fs::read_to_string(&out_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&out_path);
-    let mut blockers = parse_eject_helper_output(&raw);
-    for b in &mut blockers {
-        if b.exe_path.is_none() {
-            b.exe_path = b.pid.and_then(get_process_exe_path);
+    let raw = match read_res {
+        Ok(text) => text,
+        Err(reason) => {
+            return EjectCheckResult {
+                drive_letter,
+                ejected: false,
+                message: build_eject_failure_summary(&reason),
+                blockers: Vec::new(),
+            };
         }
-    }
-    let message = build_eject_summary_with_admin(drive_letter, false, &blockers, true);
-    EjectCheckResult {
-        drive_letter,
-        ejected: false,
-        message,
-        blockers,
+    };
+
+    match parse_helper_pipe_response(&raw, exit_code) {
+        Ok(mut blockers) => {
+            for b in &mut blockers {
+                if b.exe_path.is_none() {
+                    b.exe_path = b.pid.and_then(get_process_exe_path);
+                }
+            }
+            let message = build_eject_summary_with_admin(drive_letter, false, &blockers, true);
+            EjectCheckResult {
+                drive_letter,
+                ejected: false,
+                message,
+                blockers,
+            }
+        }
+        Err(reason) => EjectCheckResult {
+            drive_letter,
+            ejected: false,
+            message: build_eject_failure_summary(&reason),
+            blockers: Vec::new(),
+        },
     }
 }
 
@@ -1175,5 +1552,85 @@ mod tests {
             assert!(d.letter.is_ascii_alphabetic());
             assert!(!d.label.is_empty());
         }
+    }
+
+    #[test]
+    fn drag_allows_copy_and_link_only_not_move() {
+        use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+        assert_ne!(RECENT_DRAG_ALLOWED_EFFECTS.0 & DROPEFFECT_COPY.0, 0);
+        assert_ne!(RECENT_DRAG_ALLOWED_EFFECTS.0 & DROPEFFECT_LINK.0, 0);
+        assert_eq!(RECENT_DRAG_ALLOWED_EFFECTS.0 & DROPEFFECT_MOVE.0, 0);
+    }
+
+    #[test]
+    fn resolve_eject_helper_path_requires_absolute_file_beside_app() {
+        // Missing app path -> None (never bare filename)
+        assert!(resolve_eject_helper_path(None).is_none());
+        // Relative path -> None
+        assert!(resolve_eject_helper_path(Some(Path::new("helper-pill.exe"))).is_none());
+
+        let dir = std::env::temp_dir().join(format!("helper_pill_res_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_app = dir.join("helper-pill.exe");
+        std::fs::write(&fake_app, b"").unwrap();
+
+        // Helper missing beside app -> None
+        assert!(resolve_eject_helper_path(Some(&fake_app)).is_none());
+
+        // Helper present beside app -> Some(absolute path)
+        let helper = dir.join("eject_helper.exe");
+        std::fs::write(&helper, b"").unwrap();
+        let resolved = resolve_eject_helper_path(Some(&fake_app)).unwrap();
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved, helper);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secured_pipe_receives_framed_payload_and_times_out_when_no_client() {
+        // 1. Timeout when no client connects
+        let pipe_name_timeout = make_eject_pipe_name();
+        let pipe_t = create_secured_eject_pipe(&pipe_name_timeout).unwrap();
+        let ev_t = unsafe { CreateEventW(None, true, false, None).unwrap() };
+        let (ov_t, conn_t) = begin_pipe_connect(pipe_t, ev_t).unwrap();
+        let err = read_pipe_with_timeout(pipe_t, ev_t, ov_t, conn_t, None, 120).unwrap_err();
+        assert_eq!(err, "timed out");
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe_t);
+            let _ = CloseHandle(ev_t);
+            let _ = CloseHandle(pipe_t);
+        }
+
+        // 2. Round-trip payload from same-user client thread
+        let pipe_name_ok = make_eject_pipe_name();
+        let pipe_ok = create_secured_eject_pipe(&pipe_name_ok).unwrap();
+        let ev_ok = unsafe { CreateEventW(None, true, false, None).unwrap() };
+        let (ov_ok, conn_ok) = begin_pipe_connect(pipe_ok, ev_ok).unwrap();
+
+        let client_pipe = pipe_name_ok.clone();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&client_pipe)
+                .unwrap();
+            f.write_all(b"OK\nvlc.exe\t4242\tI:\\clip.mp4\n").unwrap();
+            f.flush().unwrap();
+        });
+
+        let raw = read_pipe_with_timeout(pipe_ok, ev_ok, ov_ok, conn_ok, None, 3000).unwrap();
+        writer.join().unwrap();
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe_ok);
+            let _ = CloseHandle(ev_ok);
+            let _ = CloseHandle(pipe_ok);
+        }
+
+        let blockers = parse_helper_pipe_response(&raw, Some(0)).unwrap();
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].pid, Some(4242));
+        assert_eq!(blockers[0].detail, r"I:\clip.mp4");
     }
 }

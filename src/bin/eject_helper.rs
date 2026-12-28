@@ -51,69 +51,76 @@ struct SystemHandleInformationEx {
     reserved: usize,
 }
 
+const PIPE_PREFIX: &str = r"\\.\pipe\helper_pill_eject_";
+
 fn main() {
     let mut drive_letter: Option<char> = None;
-    let mut out_path: Option<String> = None;
+    let mut pipe_name: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--drive" => {
                 if let Some(val) = args.next() {
-                    drive_letter = val.chars().next().map(|c| c.to_ascii_uppercase());
+                    if val.len() == 1 && val.as_bytes()[0].is_ascii_alphabetic() {
+                        drive_letter = Some(val.as_bytes()[0].to_ascii_uppercase() as char);
+                    }
                 }
             }
-            "--out" => {
-                out_path = args.next();
+            "--pipe" => {
+                pipe_name = args.next();
             }
             _ => {}
         }
     }
 
-    let (Some(drive), Some(out)) = (drive_letter, out_path) else {
-        return;
+    let Some(pipe) = pipe_name.filter(|p| is_valid_pipe_name(p)) else {
+        std::process::exit(1);
+    };
+
+    let Some(drive) = drive_letter else {
+        let _ = write_pipe_payload(&pipe, &format_err_response("invalid drive letter"));
+        std::process::exit(1);
     };
 
     let findings = inspect_drive_usage(drive);
-    let _ = write_findings_safely(Path::new(&out), &findings);
+    let payload = format_ok_response(&findings);
+    if write_pipe_payload(&pipe, &payload).is_err() {
+        std::process::exit(1);
+    }
 }
 
-/// Writes findings only to a brand-new `helper_pill_eject_*.txt` file inside `%TEMP%`.
-/// Refuses to overwrite any existing file or write outside the temp directory.
-fn write_findings_safely(out_path: &Path, findings: &[(String, u32, String)]) -> io::Result<()> {
-    let file_name = out_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing output file name"))?;
-    if !file_name.starts_with("helper_pill_eject_") || !file_name.ends_with(".txt") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid output file name",
-        ));
-    }
+/// Accepts only our exact named-pipe prefix with strictly alphanumeric/underscore suffix.
+fn is_valid_pipe_name(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(PIPE_PREFIX) else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.len() <= 64
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 
-    let parent = out_path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
-    let canon_parent = std::fs::canonicalize(parent)?;
-    let canon_temp = std::fs::canonicalize(std::env::temp_dir())?;
-    if canon_parent != canon_temp {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "output path must be inside temp directory",
-        ));
-    }
-
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(out_path)?;
+fn format_ok_response(findings: &[(String, u32, String)]) -> String {
+    let mut out = String::from("OK\n");
     for (exe_name, pid, detail) in findings {
         let clean_exe = exe_name.replace(['\t', '\r', '\n'], " ");
         let clean_detail = detail.replace(['\t', '\r', '\n'], " ");
-        writeln!(f, "{clean_exe}\t{pid}\t{clean_detail}")?;
+        out.push_str(&format!("{clean_exe}\t{pid}\t{clean_detail}\n"));
     }
-    Ok(())
+    out
+}
+
+fn format_err_response(reason: &str) -> String {
+    let clean = reason.replace(['\t', '\r', '\n'], " ");
+    format!("ERR\t{clean}\n")
+}
+
+fn write_pipe_payload(pipe_name: &str, payload: &str) -> io::Result<()> {
+    let mut f = OpenOptions::new().write(true).open(pipe_name)?;
+    f.write_all(payload.as_bytes())?;
+    f.flush()
 }
 
 fn inspect_drive_usage(drive: char) -> Vec<(String, u32, String)> {
@@ -389,21 +396,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refuses_to_overwrite_existing_file_or_escape_temp_dir() {
-        let existing = std::env::temp_dir().join(format!(
-            "helper_pill_eject_test_existing_{}.txt",
-            std::process::id()
-        ));
-        std::fs::write(&existing, b"keep-me").unwrap();
-        let res = write_findings_safely(&existing, &[("app.exe".into(), 1, "X:\\a".into())]);
-        assert!(res.is_err());
-        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
-        let _ = std::fs::remove_file(&existing);
+    fn validates_pipe_name_and_formats_framed_response() {
+        assert!(is_valid_pipe_name(r"\\.\pipe\helper_pill_eject_1234_abcd0123"));
+        assert!(!is_valid_pipe_name(r"\\.\pipe\helper_pill_eject_"));
+        assert!(!is_valid_pipe_name(r"\\.\pipe\helper_pill_eject_..\evil"));
+        assert!(!is_valid_pipe_name(r"C:\Temp\helper_pill_eject_1234.txt"));
+        assert!(!is_valid_pipe_name(r"\\.\pipe\other_1234"));
 
-        let outside = Path::new("helper_pill_eject_outside.txt");
-        assert!(write_findings_safely(outside, &[]).is_err());
+        let ok_empty = format_ok_response(&[]);
+        assert_eq!(ok_empty, "OK\n");
 
-        let bad_name = std::env::temp_dir().join("not_allowed.txt");
-        assert!(write_findings_safely(&bad_name, &[]).is_err());
+        let ok_rows = format_ok_response(&[("vlc.exe".into(), 42, r"I:\a\clip.mp4".into())]);
+        assert_eq!(ok_rows, "OK\nvlc.exe\t42\tI:\\a\\clip.mp4\n");
+
+        let err_resp = format_err_response("bad\ndrive");
+        assert_eq!(err_resp, "ERR\tbad drive\n");
     }
 }

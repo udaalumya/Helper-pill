@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -97,6 +98,44 @@ pub fn scan_recent_files(roots: &[(FolderSource, PathBuf)], max_items: usize) ->
     items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
     items.truncate(max_items);
     items
+}
+
+/// Returns all non-ignored top-level file paths currently in `downloads_dir`.
+pub fn scan_download_paths(downloads_dir: &Path) -> HashSet<PathBuf> {
+    let mut set = HashSet::new();
+    let Ok(entries) = fs::read_dir(downloads_dir) else {
+        return set;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_ignored_file(&path) {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.is_file()) {
+            set.insert(path);
+        }
+    }
+    set
+}
+
+/// Checks `current_recent` against the full set of previously seen Downloads paths.
+/// Returns the newest genuinely new file from `Downloads` (ignoring files that merely
+/// slid into the top-N recent list when a newer file was deleted or moved), and updates
+/// `seen_downloads` with all paths in `current_all_downloads`.
+pub fn detect_new_download(
+    seen_downloads: &mut HashSet<PathBuf>,
+    current_recent: &[RecentFile],
+    current_all_downloads: &HashSet<PathBuf>,
+) -> Option<RecentFile> {
+    let new_item = current_recent
+        .iter()
+        .find(|f| f.source == FolderSource::Downloads && !seen_downloads.contains(&f.path))
+        .cloned();
+    seen_downloads.retain(|p| current_all_downloads.contains(p));
+    for p in current_all_downloads {
+        seen_downloads.insert(p.clone());
+    }
+    new_item
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -209,5 +248,54 @@ mod tests {
             format_relative_age(now, now - Duration::from_secs(180)),
             "3m ago"
         );
+    }
+
+    #[test]
+    fn detect_new_download_ignores_files_that_slide_into_list() {
+        let dir = PathBuf::from(r"C:\Users\Test\Downloads");
+        let f1 = dir.join("newest.zip");
+        let f2 = dir.join("second.pdf");
+        let f3 = dir.join("older_slid_in.png");
+        let f4 = dir.join("brand_new.msi");
+
+        // All 3 files already existed on disk, even though only f1 & f2 fit in the top-2 recent list.
+        let mut seen: HashSet<PathBuf> = [f1.clone(), f2.clone(), f3.clone()].into_iter().collect();
+        let now = SystemTime::now();
+
+        // Simulate deleting f1 so f3 slides into the visible recent list.
+        let after_delete_recent = vec![
+            RecentFile {
+                name: "second.pdf".into(),
+                path: f2.clone(),
+                source: FolderSource::Downloads,
+                modified: now,
+                size_bytes: 100,
+            },
+            RecentFile {
+                name: "older_slid_in.png".into(),
+                path: f3.clone(),
+                source: FolderSource::Downloads,
+                modified: now,
+                size_bytes: 100,
+            },
+        ];
+        let after_delete_all: HashSet<PathBuf> = [f2.clone(), f3.clone()].into_iter().collect();
+        assert!(detect_new_download(&mut seen, &after_delete_recent, &after_delete_all).is_none());
+
+        // Now a genuinely new download f4 arrives.
+        let after_new_recent = vec![RecentFile {
+            name: "brand_new.msi".into(),
+            path: f4.clone(),
+            source: FolderSource::Downloads,
+            modified: now,
+            size_bytes: 500,
+        }];
+        let after_new_all: HashSet<PathBuf> =
+            [f2.clone(), f3.clone(), f4.clone()].into_iter().collect();
+        let detected = detect_new_download(&mut seen, &after_new_recent, &after_new_all).unwrap();
+        assert_eq!(detected.path, f4);
+
+        // Next watcher event for the same file must not re-fire.
+        assert!(detect_new_download(&mut seen, &after_new_recent, &after_new_all).is_none());
     }
 }

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -99,7 +99,8 @@ use crate::pill_logic::{
     SLOW_ROW_HEIGHT_DIP,
 };
 use crate::recent_files::{
-    format_relative_age, format_size, scan_recent_files, FolderSource, RecentFile,
+    detect_new_download, format_relative_age, format_size, scan_download_paths, scan_recent_files,
+    FolderSource, RecentFile,
 };
 use crate::settings::{
     load_settings, AccentMode, OpenMode, Settings, ThemeMode,
@@ -172,6 +173,7 @@ struct PillApp {
     geom: PillGeometry,
     known_folders: Vec<(FolderSource, PathBuf)>,
     recent_files: Vec<RecentFile>,
+    seen_download_paths: HashSet<PathBuf>,
     tidy_items: Vec<TidyCandidate>,
     tidy_scanned: bool,
     last_move_batch: Option<MoveBatch>,
@@ -394,6 +396,11 @@ impl PillApp {
 
         let known_folders = discover_known_folders();
         let recent_files = scan_recent_files(&known_folders, MAX_RECENT_FILES);
+        let seen_download_paths = known_folders
+            .iter()
+            .find(|(src, _)| *src == FolderSource::Downloads)
+            .map(|(_, dir)| scan_download_paths(dir))
+            .unwrap_or_default();
         let watcher = start_folder_watcher(&known_folders, hwnd, WM_APP_FILES_CHANGED);
 
         let mut settings = load_settings();
@@ -446,6 +453,7 @@ impl PillApp {
             geom: initial_geom,
             known_folders,
             recent_files,
+            seen_download_paths,
             tidy_items: Vec::new(),
             tidy_scanned: false,
             last_move_batch: None,
@@ -1899,21 +1907,23 @@ impl PillApp {
     }}
 
     unsafe fn refresh_recent_files(&mut self, from_watcher: bool) { unsafe {
-        let prev_paths: Vec<PathBuf> = self.recent_files.iter().map(|f| f.path.clone()).collect();
         self.recent_files = scan_recent_files(&self.known_folders, MAX_RECENT_FILES);
         let mut new_dl_popup = None;
         if from_watcher {
-            if let Some(new_dl) = self
-                .recent_files
-                .iter()
-                .find(|f| f.source == FolderSource::Downloads && !prev_paths.contains(&f.path))
-            {
-                self.news_new_download = Some(new_dl.name.clone());
-                SetTimer(Some(self.hwnd), NEWS_CLEAR_TIMER_ID, 10_000, None);
-                new_dl_popup = Some(PopupEvent::DownloadFinished {
-                    name: new_dl.name.clone(),
-                    path: new_dl.path.clone(),
-                });
+            if let Some(dl_dir) = self.downloads_dir() {
+                let current_all = scan_download_paths(dl_dir);
+                if let Some(new_dl) = detect_new_download(
+                    &mut self.seen_download_paths,
+                    &self.recent_files,
+                    &current_all,
+                ) {
+                    self.news_new_download = Some(new_dl.name.clone());
+                    SetTimer(Some(self.hwnd), NEWS_CLEAR_TIMER_ID, 10_000, None);
+                    new_dl_popup = Some(PopupEvent::DownloadFinished {
+                        name: new_dl.name,
+                        path: new_dl.path,
+                    });
+                }
             }
         }
         if self.hovered && self.active_tab == PillTab::Recent {
@@ -2489,6 +2499,10 @@ unsafe extern "system" fn wnd_proc(
                                         if let Some(dl) = app.downloads_dir().cloned() {
                                             let res = undo_move_batch(&dl, &batch);
                                             let restored_count = res.restored.len();
+                                            for restored_path in &res.restored {
+                                                app.seen_download_paths
+                                                    .insert(restored_path.clone());
+                                            }
                                             if !res.remaining.moves.is_empty() {
                                                 app.last_move_batch = Some(res.remaining);
                                             }

@@ -121,9 +121,12 @@ pub fn scan_downloads_tidy_up(downloads_dir: &Path, now: SystemTime) -> Vec<Tidy
         }
     }
 
-    // 2. Exact duplicates: group by size first, then BLAKE3 hash
+    // 2. Exact duplicates: group by size first, then BLAKE3 hash (ignore empty files)
     let mut by_size: HashMap<u64, Vec<&ScannedFile>> = HashMap::new();
     for f in &files {
+        if f.size_bytes == 0 {
+            continue;
+        }
         by_size.entry(f.size_bytes).or_default().push(f);
     }
 
@@ -143,8 +146,13 @@ pub fn scan_downloads_tidy_up(downloads_dir: &Path, now: SystemTime) -> Vec<Tidy
         if group.len() < 2 {
             continue;
         }
-        // Keep the newest copy; flag older copies as duplicates.
-        group.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+        // Keep the likely original: prefer names without "(1)" / "copy", then oldest file.
+        group.sort_by(|a, b| {
+            is_copy_like_name(&a.name)
+                .cmp(&is_copy_like_name(&b.name))
+                .then_with(|| a.modified.cmp(&b.modified))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         let original_name = group[0].name.clone();
         for dup in group.into_iter().skip(1) {
             if flagged_paths.contains(&dup.path) {
@@ -165,6 +173,35 @@ pub fn scan_downloads_tidy_up(downloads_dir: &Path, now: SystemTime) -> Vec<Tidy
 
     candidates.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.name.cmp(&b.name)));
     candidates
+}
+
+fn is_copy_like_name(name: &str) -> bool {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let lower = stem.to_ascii_lowercase();
+
+    // Match "(1)", "(2)", etc. in the stem.
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'(' {
+            let mut j = i + 1;
+            let mut has_digit = false;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                has_digit = true;
+                j += 1;
+            }
+            if has_digit && j < bytes.len() && bytes[j] == b')' {
+                return true;
+            }
+        }
+    }
+
+    // Match standalone "copy" token (e.g. "file - Copy", "Copy of file", "file_copy").
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "copy")
 }
 
 fn is_installer_extension(path: &Path) -> bool {
@@ -249,9 +286,8 @@ pub fn move_to_review(downloads_dir: &Path, paths: &[PathBuf]) -> MoveOutcome {
             });
             continue;
         };
-        let dest = unique_dest_path(&review_dir, file_name);
-        match move_file_no_overwrite(src, &dest) {
-            Ok(()) => {
+        match move_to_unique_dest(src, &review_dir, file_name) {
+            Ok(dest) => {
                 outcome.batch.moves.push(MovedFile {
                     from: src.clone(),
                     to: dest.clone(),
@@ -303,9 +339,8 @@ pub fn undo_move_batch(downloads_dir: &Path, batch: &MoveBatch) -> UndoOutcome {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("restored");
-        let dest = unique_dest_path(target_dir, file_name);
-        match move_file_no_overwrite(&moved.to, &dest) {
-            Ok(()) => {
+        match move_to_unique_dest(&moved.to, target_dir, file_name) {
+            Ok(dest) => {
                 if review_dir.is_dir() {
                     let _ = append_move_log(&review_dir, "UNDO", &moved.to, &dest);
                 }
@@ -326,21 +361,110 @@ pub fn undo_move_batch(downloads_dir: &Path, batch: &MoveBatch) -> UndoOutcome {
     outcome
 }
 
-fn move_file_no_overwrite(src: &Path, dest: &Path) -> io::Result<()> {
-    if dest.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "destination already exists",
-        ));
-    }
-    match fs::rename(src, dest) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(src, dest)?;
-            fs::remove_file(src)?;
-            Ok(())
+fn move_to_unique_dest(src: &Path, dest_dir: &Path, file_name: &str) -> io::Result<PathBuf> {
+    let mut last_err = None;
+    for _ in 0..16 {
+        let dest = unique_dest_path(dest_dir, file_name);
+        match move_file_no_overwrite(src, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
         }
     }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists")
+    }))
+}
+
+fn move_file_no_overwrite(src: &Path, dest: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_NOT_SAME_DEVICE};
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+
+        let w_src: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let w_dest: Vec<u16> = dest
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // No MOVEFILE_REPLACE_EXISTING and no MOVEFILE_COPY_ALLOWED: atomic same-volume move
+        // that never overwrites an existing file.
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(w_src.as_ptr()),
+                PCWSTR(w_dest.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let code = (err.code().0 as u32) & 0xFFFF;
+                if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "destination already exists",
+                    ))
+                } else if code == ERROR_NOT_SAME_DEVICE.0 {
+                    copy_no_overwrite_then_remove(src, dest, |r, w| {
+                        io::copy(r, w)?;
+                        Ok(())
+                    }, |p| fs::remove_file(p))
+                } else {
+                    Err(io::Error::from_raw_os_error(code as i32))
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        copy_no_overwrite_then_remove(src, dest, |r, w| {
+            io::copy(r, w)?;
+            Ok(())
+        }, |p| fs::remove_file(p))
+    }
+}
+
+/// Atomically creates `dest` with `create_new(true)` (never overwrites), copies bytes,
+/// syncs to disk, and removes `src`. If copy, sync, or source removal fails, deletes `dest`
+/// so no partial or stray copy is left behind.
+fn copy_no_overwrite_then_remove<C, R>(
+    src: &Path,
+    dest: &Path,
+    mut copy_fn: C,
+    mut remove_src: R,
+) -> io::Result<()>
+where
+    C: FnMut(&mut File, &mut File) -> io::Result<()>,
+    R: FnMut(&Path) -> io::Result<()>,
+{
+    let mut reader = File::open(src)?;
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+
+    if let Err(e) = copy_fn(&mut reader, &mut writer).and_then(|()| writer.sync_all()) {
+        drop(writer);
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    drop(writer);
+    drop(reader);
+
+    if let Err(e) = remove_src(src) {
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn append_move_log(review_dir: &Path, action: &str, from: &Path, to: &Path) -> io::Result<()> {
@@ -580,6 +704,124 @@ mod tests {
         assert!(undo2.remaining.moves.is_empty());
         assert_eq!(undo2.restored.len(), 1);
         assert_eq!(fs::read(&f1).unwrap(), b"alpha");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_file_never_overwrites_and_cleans_up_partial_or_stray_copy() {
+        let dir = temp_test_dir("safe_move");
+        let src = dir.join("source.bin");
+        let existing = dir.join("existing.bin");
+        fs::write(&src, b"new-data").unwrap();
+        fs::write(&existing, b"keep-existing").unwrap();
+
+        // Direct atomic move must never overwrite an existing destination.
+        let err = move_file_no_overwrite(&src, &existing).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-existing");
+        assert_eq!(fs::read(&src).unwrap(), b"new-data");
+
+        // Simulated copy failure mid-stream must delete the partial destination file.
+        let partial_dest = dir.join("partial.bin");
+        let err = copy_no_overwrite_then_remove(
+            &src,
+            &partial_dest,
+            |_r, w| {
+                w.write_all(b"partial")?;
+                Err(io::Error::new(io::ErrorKind::WriteZero, "disk full"))
+            },
+            |p| fs::remove_file(p),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert!(!partial_dest.exists());
+        assert_eq!(fs::read(&src).unwrap(), b"new-data");
+
+        // Simulated source-delete failure after copy must delete the stray destination file.
+        let stray_dest = dir.join("stray.bin");
+        let err = copy_no_overwrite_then_remove(
+            &src,
+            &stray_dest,
+            |r, w| {
+                io::copy(r, w)?;
+                Ok(())
+            },
+            |_p| Err(io::Error::new(io::ErrorKind::PermissionDenied, "file locked")),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!stray_dest.exists());
+        assert_eq!(fs::read(&src).unwrap(), b"new-data");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicates_keep_original_name_then_oldest_and_ignore_empty_files() {
+        let dir = temp_test_dir("dup_original");
+        let now = SystemTime::now();
+        let older = now - Duration::from_secs(10 * 86_400);
+        let newer = now - Duration::from_secs(1 * 86_400);
+
+        // Empty files must be ignored.
+        fs::write(dir.join("empty1.txt"), b"").unwrap();
+        fs::write(dir.join("empty2.txt"), b"").unwrap();
+
+        // Copy-like name is older than clean name -> keep clean name!
+        let copy_older = dir.join("report (1).pdf");
+        let clean_newer = dir.join("report.pdf");
+        fs::write(&copy_older, b"SAME_PDF_BYTES").unwrap();
+        fs::write(&clean_newer, b"SAME_PDF_BYTES").unwrap();
+        File::options()
+            .write(true)
+            .open(&copy_older)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(older))
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&clean_newer)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(newer))
+            .unwrap();
+
+        // Neither is copy-like -> keep oldest file!
+        let orig_old = dir.join("archive_a.zip");
+        let dup_new = dir.join("archive_b.zip");
+        fs::write(&orig_old, b"SAME_ZIP_BYTES").unwrap();
+        fs::write(&dup_new, b"SAME_ZIP_BYTES").unwrap();
+        File::options()
+            .write(true)
+            .open(&orig_old)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(older))
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&dup_new)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(newer))
+            .unwrap();
+
+        // "Copy of ..." -> keep non-copy name!
+        let copy_word = dir.join("Copy of notes.txt");
+        let clean_notes = dir.join("notes.txt");
+        fs::write(&copy_word, b"SAME_TXT_BYTES").unwrap();
+        fs::write(&clean_notes, b"SAME_TXT_BYTES").unwrap();
+
+        assert!(!is_copy_like_name("copyright.pdf"));
+        assert!(is_copy_like_name("report (2).pdf"));
+        assert!(is_copy_like_name("Copy of notes.txt"));
+
+        let results = scan_downloads_tidy_up(&dir, now);
+        assert!(!results.iter().any(|c| c.name == "empty1.txt" || c.name == "empty2.txt"));
+        assert!(results.iter().any(|c| c.name == "report (1).pdf"));
+        assert!(!results.iter().any(|c| c.name == "report.pdf"));
+        assert!(results.iter().any(|c| c.name == "archive_b.zip"));
+        assert!(!results.iter().any(|c| c.name == "archive_a.zip"));
+        assert!(results.iter().any(|c| c.name == "Copy of notes.txt"));
+        assert!(!results.iter().any(|c| c.name == "notes.txt"));
 
         let _ = fs::remove_dir_all(&dir);
     }
