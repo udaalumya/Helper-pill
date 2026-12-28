@@ -218,6 +218,46 @@ pub fn parse_eject_helper_output(raw: &str) -> Vec<EjectBlocker> {
     out
 }
 
+/// Parses the framed response sent over the named pipe by `eject_helper.exe`.
+/// Returns `Ok(blockers)` only when the helper exited with code `0` and sent the `OK` header.
+/// Any missing header, `ERR` header, or non-zero exit code returns `Err(reason)`.
+pub fn parse_helper_pipe_response(
+    raw: &str,
+    exit_code: Option<u32>,
+) -> Result<Vec<EjectBlocker>, String> {
+    if let Some(code) = exit_code {
+        if code != 0 {
+            return Err(format!("helper exited with code {code}"));
+        }
+    }
+    let normalized = raw.replace("\r\n", "\n");
+    let Some((first_line, body)) = normalized.split_once('\n').or_else(|| {
+        if normalized == "OK" {
+            Some(("OK", ""))
+        } else {
+            None
+        }
+    }) else {
+        return Err("incomplete response".to_string());
+    };
+    if first_line == "OK" {
+        Ok(parse_eject_helper_output(body))
+    } else if let Some(msg) = first_line.strip_prefix("ERR\t") {
+        let clean = msg.trim();
+        if clean.is_empty() {
+            Err("helper reported an error".to_string())
+        } else {
+            Err(clean.to_string())
+        }
+    } else {
+        Err("invalid response".to_string())
+    }
+}
+
+pub fn build_eject_failure_summary(reason: &str) -> String {
+    format!("Admin check failed ({reason}). Don't unplug.")
+}
+
 pub fn build_eject_summary_with_admin(
     drive_letter: char,
     ejected: bool,
@@ -341,5 +381,32 @@ mod tests {
         assert!(!has_resolved_file_or_folder(""));
         assert!(has_resolved_file_or_folder("Video-75730.mp4"));
         assert!(has_resolved_file_or_folder(r"I:\DCIM\100EOS7D\clip.mp4"));
+    }
+
+    #[test]
+    fn helper_pipe_response_distinguishes_failed_from_nothing_found() {
+        let empty_ok = parse_helper_pipe_response("OK\n", Some(0)).unwrap();
+        assert!(empty_ok.is_empty());
+
+        let found = parse_helper_pipe_response("OK\nvlc.exe\t1234\tI:\\clip.mp4\n", Some(0)).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].detail, r"I:\clip.mp4");
+
+        // Missing header / truncated -> failed, NOT nothing found
+        assert!(parse_helper_pipe_response("", Some(0)).is_err());
+        assert!(parse_helper_pipe_response("vlc.exe\t1234\tI:\\clip.mp4\n", Some(0)).is_err());
+
+        // Non-zero exit code -> failed even if OK header was written
+        assert!(parse_helper_pipe_response("OK\n", Some(1)).is_err());
+
+        // Explicit ERR header -> preserves reason
+        assert_eq!(
+            parse_helper_pipe_response("ERR\tinvalid drive\n", Some(0)).unwrap_err(),
+            "invalid drive"
+        );
+
+        let fail_msg = build_eject_failure_summary("timed out");
+        assert!(fail_msg.to_lowercase().contains("failed"));
+        assert!(!fail_msg.to_lowercase().contains("safely"));
     }
 }
