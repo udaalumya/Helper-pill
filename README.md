@@ -1,25 +1,71 @@
+<div align="center">
+
+<img src="docs/images/logo.png" width="88" alt="Helper Pill logo">
+
 # Helper Pill
 
-A small pill at the top of your Windows 11 screen for everyday PC annoyances. Written in Rust. Early version (0.3.0).
+**A small always-on-top pill at the top of your Windows 11 screen for everyday PC annoyances.<br>Written in Rust.**
+
+[![Latest release](https://img.shields.io/github/v/release/udaalumya/Helper-pill)](https://github.com/udaalumya/Helper-pill/releases/latest)
+[![Stars](https://img.shields.io/github/stars/udaalumya/Helper-pill?style=flat&color=EAB308)](https://github.com/udaalumya/Helper-pill/stargazers)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Windows 11 x64](https://img.shields.io/badge/Windows-11%20%C2%B7%20x64-0078D4)
+
+### [⬇ Download](https://github.com/udaalumya/Helper-pill/releases/latest/download/helper-pill.exe) · [What's new](https://github.com/udaalumya/Helper-pill/releases/latest)
+
+</div>
+
+Helper Pill sits quietly at the top centre of your screen. Point at it (or click it) to reach your newest files, clean up Downloads, see what is slowing your PC down, or safely eject USB drives.
+
+- **Light & quiet.** Built in Rust with Win32, Direct2D, DirectWrite, and `Windows.UI.Composition`. Uses near-zero CPU when idle.
+- **Private & offline.** No internet access, no accounts, and no telemetry.
+- **Out of the way.** Never steals keyboard focus, hides over fullscreen apps, and shrinks to a thin line when a window is maximised on the same monitor.
+- **Safe by design.** Tidy-up never deletes files (it moves them to `Downloads\To review` with Undo), Slow PC never force-kills apps, and Eject never claims a drive is safe to unplug unless `CM_Request_Device_EjectW` succeeds with no veto.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/recent.png" alt="Recent files with real Windows file icons, click to open, drag to drop"></td>
+<td width="50%"><img src="docs/images/slow-pc.png" alt="Slow PC view showing grouped memory and CPU usage with app icons"></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/images/tidy-up.png" alt="Downloads tidy-up showing old installers and duplicates with pill switches and Undo"></td>
+<td width="50%"><img src="docs/images/settings-preview.png" alt="Helper Pill Settings window with Appearance options and live pill preview"></td>
+</tr>
+</table>
+
+<p align="center">
+<img src="docs/images/thin-line.png" alt="Closed pill shrunk to a thin line over a maximised window">
+</p>
 
 ## Features
 
-- **Recent:** newest files from Downloads, Desktop and Screenshots. Click to open, or drag into another app.
-- **Tidy-up:** finds `.exe`/`.msi` installers older than 30 days and exact duplicates. Nothing is ticked by default. Ticked files move to `Downloads\To review`.
-- **Slow PC:** shows the apps using the most memory and processor, and can ask an app to close after you confirm.
-- **Eject:** lists each connected USB or removable drive on its own row with an **Eject** button, and updates automatically when drives are plugged in or removed. Ejects without admin rights first; if blocked and no app can be named, **Find what's using it** launches a separate read-only elevated helper (`eject_helper.exe`) to check open files, folders, running programs, and loaded modules on that drive.
-- **Settings:** right-click the tray icon and choose **Settings** to configure **General** (Start with Windows), **Behaviour** (open on Hover or Click, delay, hide in fullscreen), and **Appearance** (Theme, Accent, Size, Opacity).
+- **Recent:** Lists the newest files from Downloads, Desktop, and Screenshots with real Windows file icons. Click any row to open it, or drag it straight into an email or editor. Unfinished downloads are ignored.
+- **Tidy-up:** Finds `.exe`/`.msi` installers older than 30 days and exact duplicates (by size, then BLAKE3 hash, ignoring empty files). Nothing is ticked by default. Ticked files move to `Downloads\To review` without overwriting existing files, with Undo.
+- **Slow PC:** Groups processes by app with real app icons, explains CPU and memory usage in one plain sentence, and lets you ask an app to close normally (with confirmation). System processes are protected.
+- **Eject:** Lists connected USB and removable drives on their own rows and updates automatically when drives are plugged in or removed. Ejects without admin rights first; if blocked and no app can be named, **Find what's using it** launches a separate read-only elevated helper (`eject_helper.exe`) to check open files, folders, running programs, and loaded modules on that drive.
+- **Popups & closed status:** Briefly shows non-focusing status or one-action popups for finished downloads and newly plugged USB drives (can be toggled off in Settings).
+- **Settings:** Right-click the tray icon and choose **Settings** for **General** (Start with Windows), **Behaviour** (Open on Hover/Click, Delay, Hide in fullscreen, Popups), and **Appearance** (Theme, Accent, Size, Opacity, and a live preview).
 
-The pill uses Windows 11 backdrop blur (with a solid fallback when transparency effects are off), expands on hover by default, and hides during fullscreen apps. To quit, right-click its tray icon.
+## Install & Run
+
+1. Download `helper-pill.exe` (and `eject_helper.exe` into the same folder if you want the optional elevated **Find what's using it** check) from the [Releases](https://github.com/udaalumya/Helper-pill/releases/latest) page.
+2. Run `helper-pill.exe`. Only one instance runs at a time.
+
+> **Note:** The app is not code-signed, so Windows SmartScreen may warn you on first run. Only run a copy downloaded from this repository.
+
+## Your data
+
+Everything stays local on your PC:
+
+| What | Where |
+|---|---|
+| Settings | `%LOCALAPPDATA%\HelperPill\settings.txt` |
+| Tidy-up moved files & log | `Downloads\To review\` and `Downloads\To review\move-log.txt` |
 
 ## Limitations
 
-- **Undo** reverses only the last move, and only until you quit. After that, move files back from `To review` yourself. Moves are recorded in `move-log.txt` there.
-- **Eject** cannot always tell what is using a drive, especially an open folder. See [the findings](docs/eject-findings.md). Don't unplug a drive unless it was ejected.
-
-## Run
-
-Download `helper-pill.exe` from the Releases page, if a release is available, and run it. The app is not code-signed, so Windows may warn you. Only run a copy you got from this repository.
+- **Undo** reverses the last tidy-up move while the app stays open (and keeps any un-restored entries for retry if a restore fails). After you quit, move files back from `Downloads\To review` using `move-log.txt`.
+- **Eject** cannot always identify what is holding a drive without admin rights, especially an open folder. See [the findings](docs/eject-findings.md). Never unplug a drive unless it was safely ejected.
 
 ## Build from source
 
@@ -32,4 +78,8 @@ cargo test
 cargo build --release
 ```
 
-The program is created at `target\release\helper-pill.exe` (alongside `target\release\eject_helper.exe` for optional read-only admin eject checks).
+The binaries are built at `target\release\helper-pill.exe` and `target\release\eject_helper.exe`.
+
+## License
+
+[MIT](LICENSE).
