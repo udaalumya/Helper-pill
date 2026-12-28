@@ -41,11 +41,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::pill_logic::{dip_to_px, AMBER_ACCENT_RGB};
 use crate::settings::{save_settings, Settings};
 use crate::settings_ui_logic::{
-    apply_segment_selection, cards_for_category, control_rect_for_card, hit_test_settings,
-    next_focus, step_card_value, CardControl, FocusTarget, SettingsCategory, SettingsHit,
-    CARD_GAP_DIP, CARD_HEIGHT_DIP, CONTENT_PAD_DIP, SIDEBAR_WIDTH_DIP,
+    apply_segment_selection, cards_for_category, compute_appearance_preview,
+    control_rect_for_card, hit_test_settings, next_focus, step_card_value, CardControl,
+    FocusTarget, SettingsCategory, SettingsHit, CARD_GAP_DIP, CARD_HEIGHT_DIP, CONTENT_PAD_DIP,
+    SIDEBAR_WIDTH_DIP,
 };
-use crate::shell_ops::set_start_with_windows;
+use crate::shell_ops::{
+    get_windows_accent_rgb, is_windows_light_theme, is_windows_transparency_enabled,
+    set_start_with_windows,
+};
 
 pub const WM_APP_SETTINGS_RELOAD: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 10;
 pub const WM_APP_SETTINGS_CLOSED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 11;
@@ -543,6 +547,166 @@ impl SettingsWinState {
                 }
             }
 
+            if self.category == SettingsCategory::Appearance {
+                let prev_top =
+                    CONTENT_PAD_DIP + 36.0 + (cards.len() as f32 * (CARD_HEIGHT_DIP + CARD_GAP_DIP));
+                let prev_bottom = prev_top + 100.0;
+                let prev_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: card_left,
+                        top: prev_top,
+                        right: card_right,
+                        bottom: prev_bottom,
+                    },
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                };
+                self.rt.FillRoundedRectangle(&prev_rect, &card_bg);
+                self.rt.DrawRoundedRectangle(&prev_rect, &border_brush, 1.0, None);
+
+                let prev_lbl: Vec<u16> = "Preview".encode_utf16().collect();
+                self.rt.DrawText(
+                    &prev_lbl,
+                    &self.desc_fmt,
+                    &D2D_RECT_F {
+                        left: card_left + 16.0,
+                        top: prev_top + 10.0,
+                        right: card_left + 120.0,
+                        bottom: prev_top + 28.0,
+                    },
+                    &sub_brush,
+                    Default::default(),
+                    Default::default(),
+                );
+
+                // Split dark/light sample backdrop so opacity & theme contrast are immediately visible
+                let stage_l = card_left + 16.0;
+                let stage_r = card_right - 16.0;
+                let stage_t = prev_top + 32.0;
+                let stage_b = prev_bottom - 12.0;
+                let mid_x = (stage_l + stage_r) / 2.0;
+                let dark_back = self.rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F { r: 0.14, g: 0.20, b: 0.30, a: 1.0 },
+                    None,
+                );
+                let light_back = self.rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F { r: 0.89, g: 0.91, b: 0.95, a: 1.0 },
+                    None,
+                );
+                if let (Ok(db), Ok(lb)) = (dark_back, light_back) {
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: stage_l, top: stage_t, right: mid_x, bottom: stage_b },
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &db,
+                    );
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: mid_x, top: stage_t, right: stage_r, bottom: stage_b },
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &lb,
+                    );
+                }
+
+                let preview = compute_appearance_preview(
+                    &self.settings,
+                    is_windows_light_theme(),
+                    get_windows_accent_rgb(),
+                    is_windows_transparency_enabled(),
+                );
+                let pw = preview.pill_width_dip;
+                let ph = preview.pill_height_dip;
+                let px = (stage_l + stage_r - pw) / 2.0;
+                let py = (stage_t + stage_b - ph) / 2.0;
+                let pr = ph / 2.0;
+                let op = preview.opacity_alpha;
+
+                let pill_bg = self.rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: preview.palette.bg.r,
+                        g: preview.palette.bg.g,
+                        b: preview.palette.bg.b,
+                        a: preview.palette.bg.a * op,
+                    },
+                    None,
+                );
+                let pill_border = self.rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: preview.palette.border.r,
+                        g: preview.palette.border.g,
+                        b: preview.palette.border.b,
+                        a: preview.palette.border.a * op,
+                    },
+                    None,
+                );
+                let pill_accent = self.rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: preview.palette.accent.r,
+                        g: preview.palette.accent.g,
+                        b: preview.palette.accent.b,
+                        a: preview.palette.accent.a * op,
+                    },
+                    None,
+                );
+                let pill_text = self.rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: preview.palette.text_primary.r,
+                        g: preview.palette.text_primary.g,
+                        b: preview.palette.text_primary.b,
+                        a: preview.palette.text_primary.a * op,
+                    },
+                    None,
+                );
+                if let (Ok(bg_b), Ok(bd_b), Ok(ac_b), Ok(tx_b)) =
+                    (pill_bg, pill_border, pill_accent, pill_text)
+                {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: px, top: py, right: px + pw, bottom: py + ph },
+                        radiusX: pr,
+                        radiusY: pr,
+                    };
+                    self.rt.FillRoundedRectangle(&rr, &bg_b);
+                    self.rt.DrawRoundedRectangle(&rr, &bd_b, 1.1, None);
+
+                    let dot_w = 12.0 * preview.scale;
+                    let dot_h = 6.0 * preview.scale;
+                    let dot_x = px + 12.0 * preview.scale;
+                    let dot_y = py + (ph - dot_h) / 2.0;
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: dot_x,
+                                top: dot_y,
+                                right: dot_x + dot_w,
+                                bottom: dot_y + dot_h,
+                            },
+                            radiusX: dot_h / 2.0,
+                            radiusY: dot_h / 2.0,
+                        },
+                        &ac_b,
+                    );
+
+                    let sample_txt: Vec<u16> = "Helper Pill".encode_utf16().collect();
+                    self.rt.DrawText(
+                        &sample_txt,
+                        &self.title_fmt,
+                        &D2D_RECT_F {
+                            left: dot_x + dot_w + 8.0 * preview.scale,
+                            top: py,
+                            right: px + pw - 10.0 * preview.scale,
+                            bottom: py + ph,
+                        },
+                        &tx_b,
+                        Default::default(),
+                        Default::default(),
+                    );
+                }
+            }
+
             let _ = self.rt.EndDraw(None, None);
         }
     }
@@ -599,7 +763,7 @@ pub fn open_or_focus_settings(
         };
 
         let w_px = dip_to_px(720.0, 96);
-        let h_px = dip_to_px(460.0, 96);
+        let h_px = dip_to_px(548.0, 96);
         let x = mon_rect.left + ((mon_rect.right - mon_rect.left) - w_px) / 2;
         let y = mon_rect.top + ((mon_rect.bottom - mon_rect.top) - h_px) / 2;
 
@@ -630,7 +794,7 @@ pub fn open_or_focus_settings(
 
         let dpi = GetDpiForWindow(hwnd).max(96);
         let scaled_w = dip_to_px(720.0, dpi);
-        let scaled_h = dip_to_px(460.0, dpi);
+        let scaled_h = dip_to_px(548.0, dpi);
         let sx = mon_rect.left + ((mon_rect.right - mon_rect.left) - scaled_w) / 2;
         let sy = mon_rect.top + ((mon_rect.bottom - mon_rect.top) - scaled_h) / 2;
         let _ = SetWindowPos(hwnd, None, sx, sy, scaled_w, scaled_h, SWP_NOZORDER);

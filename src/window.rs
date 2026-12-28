@@ -126,6 +126,7 @@ const WM_APP_FILES_CHANGED: u32 = WM_APP + 3;
 const WM_APP_SLOW_PC_READY: u32 = WM_APP + 4;
 const WM_APP_EJECT_READY: u32 = WM_APP + 5;
 const WM_APP_ICONS_READY: u32 = WM_APP + 6;
+const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 7;
 const FULLSCREEN_TIMER_ID: usize = 1;
 const FILES_DEBOUNCE_TIMER_ID: usize = 2;
 const OPEN_DELAY_TIMER_ID: usize = 3;
@@ -2941,6 +2942,13 @@ unsafe extern "system" fn wnd_proc(
 
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
             let _ = app.update_layout_and_redraw();
+            LRESULT(0)
+        }
+
+        WM_APP_OPEN_SETTINGS => {
+            let icon = load_app_tray_icon().unwrap_or_default();
+            app.settings_hwnd =
+                open_or_focus_settings(hwnd, app.settings.clone(), app.settings_hwnd, icon);
             LRESULT(0)
         }
 

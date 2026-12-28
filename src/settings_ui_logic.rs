@@ -1,3 +1,4 @@
+use crate::pill_logic::{resolve_palette_glass, PillPalette, AMBER_ACCENT_RGB};
 use crate::settings::{
     AccentMode, HoverDelay, OpenMode, PillOpacity, PillSize, Settings, ThemeMode,
 };
@@ -294,6 +295,40 @@ pub fn apply_segment_selection(
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppearancePreview {
+    pub palette: PillPalette,
+    pub pill_width_dip: f32,
+    pub pill_height_dip: f32,
+    pub scale: f32,
+    pub opacity_alpha: f32,
+}
+
+pub fn compute_appearance_preview(
+    settings: &Settings,
+    win_is_light: bool,
+    win_accent: Option<(f32, f32, f32)>,
+    win_glass: bool,
+) -> AppearancePreview {
+    let is_light = match settings.theme {
+        ThemeMode::Dark => false,
+        ThemeMode::Light => true,
+        ThemeMode::FollowWindows => win_is_light,
+    };
+    let accent = match settings.accent {
+        AccentMode::Amber => AMBER_ACCENT_RGB,
+        AccentMode::WindowsAccent => win_accent.unwrap_or(AMBER_ACCENT_RGB),
+    };
+    let scale = settings.size.scale();
+    AppearancePreview {
+        palette: resolve_palette_glass(is_light, accent, win_glass),
+        pill_width_dip: 148.0 * scale,
+        pill_height_dip: 32.0 * scale,
+        scale,
+        opacity_alpha: settings.opacity.alpha(),
+    }
+}
+
 pub fn step_card_value(
     settings: &mut Settings,
     category: SettingsCategory,
@@ -361,5 +396,23 @@ mod tests {
 
         let f = next_focus(FocusTarget::Sidebar(SettingsCategory::Appearance), SettingsCategory::Appearance, true);
         assert_eq!(f, FocusTarget::Card(0));
+    }
+
+    #[test]
+    fn appearance_preview_updates_with_theme_accent_size_and_opacity() {
+        let mut s = Settings::default();
+        let dark_amber = compute_appearance_preview(&s, false, Some((0.1, 0.5, 0.9)), true);
+        assert_eq!(dark_amber.pill_width_dip, 148.0);
+        assert_eq!(dark_amber.opacity_alpha, 1.0);
+
+        s.theme = ThemeMode::Light;
+        s.accent = AccentMode::WindowsAccent;
+        s.size = PillSize::Large;
+        s.opacity = PillOpacity::Eighty;
+        let light_win = compute_appearance_preview(&s, false, Some((0.1, 0.5, 0.9)), true);
+        assert!(light_win.palette.bg.r > 0.8);
+        assert!((light_win.palette.accent.b - 0.9).abs() < 0.01);
+        assert!(light_win.pill_width_dip > dark_amber.pill_width_dip);
+        assert_eq!(light_win.opacity_alpha, 0.80);
     }
 }
